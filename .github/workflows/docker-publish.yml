@@ -354,10 +354,10 @@ jobs:
       - name: Scan gate
         run: |
           set -euo pipefail
-          jq '.Results |= map(select(.Class == "os-pkgs"))' trivy.json > gate.json
+          jq '.Results = ((.Results // []) | map(select(.Class == "os-pkgs")))' trivy.json > gate.json
           trivy convert --severity CRITICAL --exit-code 1 --format table gate.json
           for image in embed integrated; do
-            jq '.Results |= map(select(.Class == "os-pkgs"))' "trivy-$image.json" > "gate-$image.json"
+            jq '.Results = ((.Results // []) | map(select(.Class == "os-pkgs")))' "trivy-$image.json" > "gate-$image.json"
             trivy convert --severity CRITICAL --exit-code 1 --format table "gate-$image.json"
           done
       # Report: those findings go to the repository's code scanning. Advisory — it never fails the job.
