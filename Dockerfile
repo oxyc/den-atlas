@@ -39,7 +39,7 @@ RUN printf '%s\n' "$DEN_VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$' \
 # Optional migration targets. Neither is the Dockerfile's final/default target, so the published Atlas image
 # remains the same static-musl server. Select `--target den-atlas-embedded` or `--target den-embed` explicitly.
 # ORT's archive needs Debian trixie's newer libstdc++; this cannot reuse the normal Alpine/musl builder.
-FROM rust:1.99.1-trixie@sha256:8a4e90c7946b74626488b1446f712c0fe0ed1a596cbd3d871684bc9c5433ae07 AS embedded-chef
+FROM rust:1.100.0-trixie@sha256:e84068000361bf3d4a5ba2b7647f62893528b1eb9f847d7a23b493f5ce8ea254 AS embedded-chef
 WORKDIR /app
 RUN apt-get update && apt-get install -y --no-install-recommends build-essential \
     && rm -rf /var/lib/apt/lists/* \
