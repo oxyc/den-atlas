@@ -152,6 +152,16 @@ impl TitleIndex {
         }
     }
 
+    /// A title's name in the export, when the export has it.
+    pub fn title_of(&self, media_type: MediaType, tmdb_id: u32) -> Option<&str> {
+        let key = |i: u32| (self.kinds[i as usize], self.ids[i as usize]);
+        let at = self.positions.partition_point(|&i| key(i) < (media_type, tmdb_id));
+        match self.positions.get(at) {
+            Some(&i) if key(i) == (media_type, tmdb_id) => Some(self.titles.get(i as usize)),
+            _ => None,
+        }
+    }
+
     /// Roughly what the index holds in memory, for logs.
     pub fn approx_bytes(&self) -> usize {
         self.titles.bytes()
@@ -304,6 +314,15 @@ mod tests {
         assert_eq!(idx.popularity_of(MediaType::Tv, 5), Some(60.0));
         assert_eq!(idx.popularity_of(MediaType::Movie, 5), None, "another type, another title");
         assert_eq!(idx.popularity_of(MediaType::Movie, 99), None);
+    }
+
+    #[test]
+    fn a_titles_name_is_found_by_type_and_id() {
+        let idx = index();
+        assert_eq!(idx.title_of(MediaType::Tv, 5), Some("Pokémon"));
+        assert_eq!(idx.title_of(MediaType::Movie, 6), Some("Matrix Reloaded"));
+        assert_eq!(idx.title_of(MediaType::Movie, 5), None, "another type, another title");
+        assert_eq!(idx.title_of(MediaType::Movie, 99), None);
     }
 
     #[test]

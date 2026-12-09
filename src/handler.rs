@@ -384,7 +384,13 @@ async fn route(State(state): State<Arc<AppState>>, req: Request) -> Response {
         return serve_json(
             &method,
             &headers,
-            manifest_json(&config, state.titles.is_some(), state.motn.enabled(), state.tvmaze.enabled()),
+            manifest_json(
+                &config,
+                state.titles.is_some(),
+                state.motn.enabled(),
+                state.tvmaze.enabled(),
+                state.index.is_some(),
+            ),
             "public, max-age=3600, stale-while-revalidate=600, stale-if-error=86400",
             None,
         )
@@ -417,6 +423,9 @@ async fn route(State(state): State<Arc<AppState>>, req: Request) -> Response {
     }
     if let Some(rest) = route.strip_prefix("/catalog/") {
         return handle_catalog(&method, &headers, rest, &query, &config, &state).await;
+    }
+    if let Some(rest) = route.strip_prefix("/meta/") {
+        return handle_meta(&method, &headers, rest, &state).await;
     }
     if let Some(rest) = route.strip_prefix("/index/") {
         return handle_index(&method, &headers, rest, &query, &state).await;
@@ -587,7 +596,7 @@ async fn handle_airing_batch(state: &Arc<AppState>, req: Request) -> Response {
 }
 
 /// Whether an `imdb` hint names an IMDb title: `tt` and digits, as TVmaze's lookup takes it.
-fn valid_imdb(imdb: &str) -> bool {
+pub(crate) fn valid_imdb(imdb: &str) -> bool {
     imdb.len() <= 12
         && imdb.strip_prefix("tt").is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
 }
@@ -1093,7 +1102,15 @@ async fn handle_catalog(
             if r.stale {
                 timing.push_str(", cache;desc=stale");
             }
-            let filtered = filter_catalog_maturity(&r.body, type_, state, maturity);
+            let mut filtered = filter_catalog_maturity(&r.body, type_, state, maturity);
+            // A stock Stremio client's genre pick (the manifest's `genre` extra), applied before the page is cut.
+            if let Some(genre) = extra_value(extra, "genre").map(|genre| percent_decode(&genre)) {
+                let indexes = match loaded_indexes(state).await {
+                    Ok(indexes) => indexes,
+                    Err(resp) => return resp,
+                };
+                filtered = crate::stremio::filter_genre(&filtered, type_, indexes.as_deref(), &genre);
+            }
             let mut resp = serve_json_for_policy(
                 method,
                 headers,
@@ -1112,6 +1129,50 @@ async fn handle_catalog(
             with_timing(resp, &format!("{timing}, total;dur={}", ms(started.elapsed())))
         }
         None => json_response(r#"{"error":"not_found"}"#, StatusCode::NOT_FOUND),
+    }
+}
+
+/// The indexes, loading them if they are not yet; `None` without `INDEX_QUERIES`. A failed load is the 503 to answer.
+async fn loaded_indexes(state: &AppState) -> Result<Option<Arc<crate::queries::Indexes>>, Response> {
+    let Some(queries) = state.index.as_ref() else { return Ok(None) };
+    match queries.get(|| ()).await {
+        Ok((indexes, _)) => Ok(Some(indexes)),
+        Err(e) => {
+            eprintln!("index load failed: {e}");
+            Err(unavailable_response(r#"{"error":"index_unavailable"}"#, RELOAD_WAIT))
+        }
+    }
+}
+
+/// `GET /meta/{movie|series}/{id}.json` — Stremio's `meta` resource, for an IMDb id the store holds or a `tmdb:<n>`
+/// id (`stremio::meta_json`). A title atlas knows nothing of is a 404, which a client answers from its other meta
+/// addons.
+async fn handle_meta(
+    method: &Method,
+    headers: &axum::http::HeaderMap,
+    rest: &str,
+    state: &Arc<AppState>,
+) -> Response {
+    let not_found = || json_response(r#"{"error":"not_found"}"#, StatusCode::NOT_FOUND);
+    let Some((type_, id)) = rest.strip_suffix(".json").and_then(|rest| rest.split_once('/')) else {
+        return not_found();
+    };
+    let id = percent_decode(id);
+    let (Some(media_type), Some(asked)) = (index_media_type(type_), crate::stremio::MetaId::parse(&id))
+    else {
+        return not_found();
+    };
+    let indexes = match loaded_indexes(state).await {
+        Ok(indexes) => indexes,
+        Err(resp) => return resp,
+    };
+    let export = state.titles.as_ref().and_then(|titles| titles.index());
+    match crate::stremio::meta_json(indexes.as_deref(), export.as_deref(), media_type, &id, asked) {
+        Some(meta) => {
+            serve_json(method, headers, serde_json::json!({ "meta": meta }).to_string(), DATASET_ANSWER, None)
+                .await
+        }
+        None => not_found(),
     }
 }
 
@@ -2881,18 +2942,24 @@ async fn handle_title_search(
         den_index::MediaType::Movie
     };
     let runtime = state.maturity_providers.snapshot();
-    let body = titles::metas_json_with(&index, &query, media_type, |id| {
-        maturity.allows_title_with(
-            || {
-                store
-                    .and_then(|store| store.minimum_age(kind, id))
-                    .into_iter()
-                    .chain(state.maturity_providers.minimum_age_in(&runtime, (kind, id), maturity.region))
-                    .max()
-            },
-            |band| store.is_some_and(|store| store.kid_audience_relevant(kind, id, band)),
-        )
-    });
+    let body = titles::metas_json_with(
+        &index,
+        &query,
+        media_type,
+        |id| {
+            maturity.allows_title_with(
+                || {
+                    store
+                        .and_then(|store| store.minimum_age(kind, id))
+                        .into_iter()
+                        .chain(state.maturity_providers.minimum_age_in(&runtime, (kind, id), maturity.region))
+                        .max()
+                },
+                |band| store.is_some_and(|store| store.kid_audience_relevant(kind, id, band)),
+            )
+        },
+        |id| store.and_then(|store| store.imdb_id(kind, id)),
+    );
     let searched = started.elapsed();
     let resp = serve_json_for_policy(
         method,
@@ -3639,6 +3706,313 @@ mod tests {
         assert_eq!(resp.headers().get(DEGRADED).unwrap(), "title_index_building");
         assert_eq!(resp.headers().get("cache-control").unwrap(), "no-store");
         assert_eq!(body_of(resp).await, r#"{"metas":[]}"#);
+    }
+
+    /// A three-title store for the Stremio meta tests: a film with every credit and an IMDb id, an animated series
+    /// that ended, and a film with no IMDb id. `source` serves the provider rows; `export` is the title search's.
+    fn meta_state(
+        name: &str,
+        source: Option<Arc<dyn crate::justwatch::TrendingSource>>,
+        export: Option<den_titlesearch::TitleIndex>,
+    ) -> Arc<AppState> {
+        use crate::store::fixture::{Entity, Title};
+        const D2015: i32 = 16436;
+        let dir = std::env::temp_dir().join(format!("{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let titles = [
+            Title {
+                media: 0,
+                tmdb_id: 1,
+                primary_genre: "Drama",
+                plot: vec![100, 0, 0],
+                card: Some(("One", Some("/1.jpg"), Some(1985))),
+                votes: 100,
+                imdb: Some("tt0000001"),
+                genres: vec![80, 18],
+                makers: vec![1, 5],
+                directors: vec![1],
+                writers: vec![5],
+                cast: vec![2, 3],
+                runtime: 95,
+                ..Title::default()
+            },
+            Title {
+                media: 0,
+                tmdb_id: 2,
+                primary_genre: "Comedy",
+                plot: vec![0, 0, 100],
+                card: Some(("Two", None, Some(1995))),
+                votes: 50,
+                ..Title::default()
+            },
+            Title {
+                media: 1,
+                tmdb_id: 4,
+                primary_genre: "Comedy",
+                animated: true,
+                plot: vec![0, 100, 0],
+                card: Some(("Four", None, Some(2010))),
+                votes: 300,
+                imdb: Some("tt0000004"),
+                ended: Some((D2015, 2)),
+                makers: vec![7],
+                creators: vec![7],
+                ..Title::default()
+            },
+        ];
+        let entities = [
+            Entity { qid: 1, name: "A Director", ..Entity::default() },
+            Entity { qid: 2, name: "Lead Actor", ..Entity::default() },
+            Entity { qid: 3, name: "Second Lead", ..Entity::default() },
+            Entity { qid: 5, name: "A Writer", ..Entity::default() },
+            Entity { qid: 7, name: "A Creator", ..Entity::default() },
+        ];
+        crate::store::fixture::write(&dir.join("s.store"), "v1", 3, &titles, &entities);
+        std::fs::write(
+            dir.join("dataset.meta.json"),
+            br#"{"datasetVersion":"v1","taxonomyVersion":"t","embeddingModel":"m","dims":3,
+                 "quantization":"int8","storeFile":"s.store"}"#,
+        )
+        .unwrap();
+        let ds = crate::dataset::Dataset::load(&dir).expect("meta fixture dataset");
+        let index = Arc::new(crate::queries::IndexQueries::new(&ds));
+        let base = match source {
+            Some(source) => AppState::for_test_with_source(source),
+            None => AppState::for_test(None),
+        };
+        Arc::new(AppState {
+            dataset: Some(ds),
+            index: Some(index),
+            titles: export.map(|export| Arc::new(crate::titles::TitleSearch::with_index(export))),
+            ..base
+        })
+    }
+
+    fn json_of(body: &str) -> serde_json::Value {
+        serde_json::from_str(body).unwrap_or_else(|e| panic!("{e}: {body}"))
+    }
+
+    /// A film the store holds, by its IMDb id: its card's name and year, the labels' genre then the facts', each
+    /// credit under its own heading, and nothing of TMDB's — no poster and no prose.
+    #[tokio::test]
+    async fn a_meta_is_the_store_description_of_a_title() {
+        let state = meta_state("den-atlas-meta-film", None, None);
+        let resp = get(&state, "/meta/movie/tt0000001.json").await;
+        assert_eq!(resp.status(), 200);
+        assert_eq!(resp.headers()["cache-control"], DATASET_ANSWER);
+        let meta = json_of(&body_of(resp).await)["meta"].clone();
+        assert_eq!(meta["id"], "tt0000001");
+        assert_eq!(meta["type"], "movie");
+        assert_eq!(meta["name"], "One");
+        assert_eq!(meta["releaseInfo"], "1985");
+        assert_eq!(meta["genres"], serde_json::json!(["Drama", "Crime"]));
+        assert_eq!(meta["runtime"], "95 min");
+        assert_eq!(meta["imdb_id"], "tt0000001");
+        assert_eq!(meta["moviedb_id"], 1);
+        let links: Vec<(String, String)> = meta["links"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|l| (l["category"].as_str().unwrap().to_owned(), l["name"].as_str().unwrap().to_owned()))
+            .collect();
+        let want = [
+            ("Genres", "Drama"),
+            ("Genres", "Crime"),
+            ("Directors", "A Director"),
+            ("Writers", "A Writer"),
+            ("Cast", "Lead Actor"),
+            ("Cast", "Second Lead"),
+        ];
+        assert_eq!(links, want.map(|(c, n)| (c.to_owned(), n.to_owned())));
+        assert_eq!(meta["links"][2]["url"], "stremio:///search?search=A%20Director");
+        for absent in ["poster", "background", "logo", "description", "behaviorHints"] {
+            assert!(meta.get(absent).is_none(), "{absent} in {meta}");
+        }
+    }
+
+    /// A `tmdb:` id opens the same title, encoded or not; its streams are still asked for by the IMDb id. A series
+    /// gets its years and its creators; a title of the other type, or one the store does not hold, is a 404.
+    #[tokio::test]
+    async fn a_meta_answers_tmdb_ids_series_and_misses() {
+        let state = meta_state("den-atlas-meta-ids", None, None);
+        for path in ["/meta/movie/tmdb:1.json", "/meta/movie/tmdb%3A1.json"] {
+            let resp = get(&state, path).await;
+            assert_eq!(resp.status(), 200, "{path}");
+            let meta = json_of(&body_of(resp).await)["meta"].clone();
+            assert_eq!(meta["id"], "tmdb:1", "the id is echoed as asked");
+            assert_eq!(meta["name"], "One");
+            assert_eq!(meta["behaviorHints"]["defaultVideoId"], "tt0000001");
+        }
+        let series =
+            json_of(&body_of(get(&state, "/meta/series/tt0000004.json").await).await)["meta"].clone();
+        assert_eq!(series["type"], "series");
+        assert_eq!(series["releaseInfo"], "2010–2015");
+        assert_eq!(series["genres"], serde_json::json!(["Comedy", "Animation"]));
+        assert!(series["links"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|l| l["category"] == "Creators" && l["name"] == "A Creator"));
+        assert!(series.get("behaviorHints").is_none(), "a series has no default video");
+        let unlinked = json_of(&body_of(get(&state, "/meta/movie/tmdb:2.json").await).await)["meta"].clone();
+        assert_eq!(unlinked["name"], "Two");
+        assert!(unlinked.get("imdb_id").is_none() && unlinked.get("behaviorHints").is_none());
+        for path in [
+            "/meta/movie/tt0000004.json",
+            "/meta/series/tt0000001.json",
+            "/meta/movie/tt0999999.json",
+            "/meta/movie/tmdb:999.json",
+            "/meta/movie/kitsu:1.json",
+            "/meta/anime/tt0000001.json",
+            "/meta/movie/tt0000001",
+        ] {
+            assert_eq!(get(&state, path).await.status(), 404, "{path}");
+        }
+    }
+
+    /// A title the search lists by `tmdb:` that the store does not hold opens with the name the search showed.
+    #[tokio::test]
+    async fn a_meta_for_a_title_outside_the_store_is_its_search_name() {
+        use den_titlesearch::{MediaType, TitleIndex, TitleRecord};
+        let export = TitleIndex::build(vec![TitleRecord {
+            tmdb_id: 999,
+            media_type: MediaType::Movie,
+            title: "Export Only".into(),
+            popularity: 1.0,
+        }]);
+        let state = meta_state("den-atlas-meta-export", None, Some(export));
+        let meta = json_of(&body_of(get(&state, "/meta/movie/tmdb:999.json").await).await)["meta"].clone();
+        assert_eq!(
+            meta,
+            serde_json::json!({ "id": "tmdb:999", "type": "movie", "name": "Export Only",
+                                              "moviedb_id": 999 })
+        );
+        assert_eq!(get(&state, "/meta/series/tmdb:999.json").await.status(), 404);
+        // Search lists a stored title by its IMDb id and the rest by `tmdb:`, and every id it lists opens.
+        let listed =
+            json_of(&body_of(get(&state, "/catalog/movie/den-titles/search=export.json").await).await);
+        assert_eq!(listed["metas"][0]["id"], "tmdb:999");
+    }
+
+    /// Wikidata's name answers a `tmdb:` id the store has a name but no card for (den-spec's fixture names movie 3).
+    #[tokio::test]
+    async fn a_meta_without_a_card_takes_wikidatas_name() {
+        let Some(state) = franchise_state("den-atlas-meta-wikidata", false) else { return };
+        let meta = json_of(&body_of(get(&state, "/meta/movie/tmdb:3.json").await).await)["meta"].clone();
+        assert_eq!(meta["name"], "Delta");
+        assert_eq!(meta["releaseInfo"], "2001");
+    }
+
+    /// The provider rows filter by a stock client's `genre` pick, by any genre the labels or the facts give a
+    /// title, before the page is cut; a row asked for without one is unchanged.
+    #[tokio::test]
+    async fn a_provider_row_filters_by_genre() {
+        use crate::justwatch::{ObjectType, TrendingItem};
+        struct Row;
+        #[async_trait::async_trait]
+        impl crate::justwatch::TrendingSource for Row {
+            async fn popular(
+                &self,
+                _: &str,
+                _: ObjectType,
+                _: &str,
+                _: &str,
+            ) -> Result<Vec<TrendingItem>, ()> {
+                let item = |imdb: &str, moviedb: Option<i64>, rank: usize| TrendingItem {
+                    imdb: imdb.to_owned(),
+                    moviedb,
+                    title: imdb.to_owned(),
+                    rank,
+                    rating: None,
+                    year: None,
+                    at: None,
+                };
+                Ok(vec![
+                    item("tt0000001", Some(1), 0),
+                    item("tt0000002", Some(2), 1),
+                    item("tt0000003", None, 2),
+                    item("tt0000009", Some(9), 3),
+                ])
+            }
+            async fn new_titles(&self, _: &str, _: ObjectType, _: &str) -> Result<Vec<TrendingItem>, ()> {
+                Ok(Vec::new())
+            }
+            async fn packages(&self, _: &str) -> Result<Vec<(i64, String)>, ()> {
+                Ok(vec![(8, "nfx".to_owned())])
+            }
+        }
+        let state = meta_state("den-atlas-meta-genre", Some(Arc::new(Row)), None);
+        let ids = |body: String| -> Vec<String> {
+            json_of(&body)["metas"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|m| m["id"].as_str().unwrap().to_owned())
+                .collect()
+        };
+        let all = ids(body_of(get(&state, "/catalog/movie/jw-nfx.json").await).await);
+        assert_eq!(all, ["tt0000001", "tt0000002", "tt0000003", "tt0000009"]);
+        let drama = ids(body_of(get(&state, "/catalog/movie/jw-nfx/genre=Drama.json").await).await);
+        assert_eq!(drama, ["tt0000001"]);
+        // Crime is the facts' genre, not the labels'.
+        let crime = ids(body_of(get(&state, "/catalog/movie/jw-nfx/genre=Crime.json").await).await);
+        assert_eq!(crime, ["tt0000001"]);
+        let comedy = ids(body_of(get(&state, "/catalog/movie/jw-nfx/genre=Comedy&skip=0.json").await).await);
+        assert_eq!(comedy, ["tt0000002"]);
+        let paged = ids(body_of(get(&state, "/catalog/movie/jw-nfx/genre=Comedy&skip=1.json").await).await);
+        assert!(paged.is_empty(), "the page is cut after the genre: {paged:?}");
+        let spaced =
+            ids(body_of(get(&state, "/catalog/movie/jw-nfx/genre=Science%20Fiction.json").await).await);
+        assert!(spaced.is_empty());
+        let unknown = ids(body_of(get(&state, "/catalog/movie/jw-nfx/genre=Nope.json").await).await);
+        assert!(unknown.is_empty());
+    }
+
+    /// What the manifest declares is what is served: every declared resource answers, every id a catalog lists
+    /// opens through the meta it declares, and every prefix it names is one that meta answers.
+    #[tokio::test]
+    async fn the_manifest_declares_what_is_served() {
+        use den_titlesearch::{MediaType, TitleIndex, TitleRecord};
+        let export = TitleIndex::build(vec![
+            TitleRecord { tmdb_id: 1, media_type: MediaType::Movie, title: "One".into(), popularity: 9.0 },
+            TitleRecord {
+                tmdb_id: 999,
+                media_type: MediaType::Movie,
+                title: "One More".into(),
+                popularity: 1.0,
+            },
+        ]);
+        let state = meta_state("den-atlas-meta-manifest", None, Some(export));
+        let manifest = json_of(&body_of(get(&state, "/manifest.json").await).await);
+        let resources: Vec<&str> =
+            manifest["resources"].as_array().unwrap().iter().map(|r| r.as_str().unwrap()).collect();
+        assert_eq!(resources, ["dataset", "catalog", "meta"]);
+        let prefixes: Vec<&str> =
+            manifest["idPrefixes"].as_array().unwrap().iter().map(|p| p.as_str().unwrap()).collect();
+        assert_eq!(prefixes, ["tt", "tmdb:"]);
+        assert_eq!(get(&state, "/dataset.json").await.status(), 200);
+        // Each prefix is answered by the meta resource.
+        for path in ["/meta/movie/tt0000001.json", "/meta/movie/tmdb:999.json"] {
+            assert_eq!(get(&state, path).await.status(), 200, "{path}");
+        }
+        // Every id the search catalog lists carries a declared prefix and opens.
+        let listed = json_of(&body_of(get(&state, "/catalog/movie/den-titles/search=one.json").await).await);
+        let metas = listed["metas"].as_array().unwrap();
+        assert_eq!(metas.len(), 2);
+        for meta in metas {
+            let id = meta["id"].as_str().unwrap();
+            assert!(prefixes.iter().any(|p| id.starts_with(p)), "{id} has no declared prefix");
+            let resp = get(&state, &format!("/meta/movie/{id}.json")).await;
+            assert_eq!(resp.status(), 200, "{id} does not open");
+        }
+        assert_eq!(metas[0]["id"], "tt0000001", "a stored title is listed by its IMDb id");
+        assert_eq!(metas[0]["moviedb_id"], 1, "and keeps the TMDB id the Den apps read");
+        // Without the indexes or title search nothing answers a meta, and none is declared.
+        let bare = Arc::new(AppState::for_test(None));
+        let manifest = json_of(&body_of(get(&bare, "/manifest.json").await).await);
+        assert_eq!(manifest["resources"], serde_json::json!(["dataset", "catalog"]));
+        assert_eq!(manifest["idPrefixes"], serde_json::json!(["tt"]));
+        assert_eq!(get(&bare, "/meta/movie/tt0000001.json").await.status(), 404);
     }
 
     fn index_state(name: &str) -> Arc<AppState> {

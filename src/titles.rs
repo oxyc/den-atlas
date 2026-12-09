@@ -162,15 +162,19 @@ fn inflate_into(scanner: ExportScanner, gz: &[u8]) -> std::io::Result<ExportScan
 /// original title, at most a day old.
 #[cfg(test)]
 pub fn metas_json(index: &TitleIndex, query: &str, media_type: MediaType) -> String {
-    metas_json_with(index, query, media_type, |_| true)
+    metas_json_with(index, query, media_type, |_| true, |_| None)
 }
 
-/// As `metas_json`, filtering the full ranked hit stream before the result limit is applied.
-pub fn metas_json_with(
+/// As `metas_json`, filtering the full ranked hit stream before the result limit is applied. `imdb` gives a
+/// title's IMDb id where the store holds one: the meta's `id` is then that `tt…` id, which a stock Stremio client
+/// resolves through any meta addon, and `imdb_id` carries it too. Otherwise the id is `tmdb:<n>`, which atlas's
+/// own `meta` resource answers (`stremio::meta_json`).
+pub fn metas_json_with<'a>(
     index: &TitleIndex,
     query: &str,
     media_type: MediaType,
     allow: impl Fn(u32) -> bool,
+    imdb: impl Fn(u32) -> Option<&'a str>,
 ) -> String {
     let metas: Vec<serde_json::Value> = index
         .search(query, Some(media_type), index.len())
@@ -178,12 +182,17 @@ pub fn metas_json_with(
         .filter(|hit| allow(hit.tmdb_id))
         .take(RESULT_LIMIT)
         .map(|hit| {
-            serde_json::json!({
+            let mut meta = serde_json::json!({
                 "id": format!("tmdb:{}", hit.tmdb_id),
                 "type": media_type.stremio_type(),
                 "name": hit.title,
                 "moviedb_id": hit.tmdb_id,
-            })
+            });
+            if let Some(imdb) = imdb(hit.tmdb_id) {
+                meta["id"] = serde_json::json!(imdb);
+                meta["imdb_id"] = serde_json::json!(imdb);
+            }
+            meta
         })
         .collect();
     serde_json::json!({ "metas": metas }).to_string()
@@ -227,6 +236,30 @@ mod tests {
         assert_eq!(v["metas"][0]["moviedb_id"], 603);
         assert_eq!(v["metas"][0]["name"], "The Matrix");
         assert_eq!(metas_json(&index, "matrix", MediaType::Tv), r#"{"metas":[]}"#);
+    }
+
+    /// A title the store has an IMDb id for is listed by it, the TMDB id kept beside it for the Den apps; one it
+    /// has none for keeps the `tmdb:` id.
+    #[test]
+    fn a_hit_with_an_imdb_id_is_listed_by_it() {
+        let movies = gz(concat!(
+            "{\"adult\":false,\"id\":603,\"original_title\":\"The Matrix\",\"popularity\":80}\n",
+            "{\"adult\":false,\"id\":604,\"original_title\":\"The Matrix Reloaded\",\"popularity\":70}\n",
+        ));
+        let index = build(&movies, &gz("")).unwrap();
+        let body = metas_json_with(
+            &index,
+            "matrix",
+            MediaType::Movie,
+            |_| true,
+            |id| (id == 603).then_some("tt0133093"),
+        );
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let by = |tmdb: u32| v["metas"].as_array().unwrap().iter().find(|m| m["moviedb_id"] == tmdb).unwrap();
+        assert_eq!(by(603)["id"], "tt0133093");
+        assert_eq!(by(603)["imdb_id"], "tt0133093");
+        assert_eq!(by(604)["id"], "tmdb:604");
+        assert!(by(604).get("imdb_id").is_none());
     }
 
     /// The series export fails for every day tried, then answers. The retry downloads only the series file:

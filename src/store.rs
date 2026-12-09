@@ -189,6 +189,14 @@ impl MappedStore {
         self.keys.binary_search(&want).ok()
     }
 
+    /// A title's IMDb id (`tt…`), where the store holds one for it.
+    pub fn imdb_id(&self, media_type: den_index::MediaType, tmdb_id: u32) -> Option<&str> {
+        let row = self.row_of(media_type, tmdb_id)?;
+        let view = self.view();
+        let id = *view.per_row::<u32>("imdb").ok()?.get(row)?;
+        view.strings().ok()?.get(id).filter(|imdb| imdb.starts_with("tt"))
+    }
+
     /// The store's own vote count for a row; `None` when the store carries no `votes` column.
     pub fn votes(&self, row: usize) -> Option<u32> {
         self.votes.as_ref()?.get(row).copied()

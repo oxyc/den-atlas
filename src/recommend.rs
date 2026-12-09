@@ -391,30 +391,37 @@ const GENRE_IDS: &[u16] = &[
     10763, 10764, 10766, 10767,
 ];
 
+/// The labels' genre vocabulary: TMDB's film genre names and their ids, alphabetical.
+pub(crate) const GENRE_NAMES: &[(&str, u16)] = &[
+    ("Action", 28),
+    ("Adventure", 12),
+    ("Animation", 16),
+    ("Comedy", 35),
+    ("Crime", 80),
+    ("Documentary", 99),
+    ("Drama", 18),
+    ("Family", 10751),
+    ("Fantasy", 14),
+    ("History", 36),
+    ("Horror", 27),
+    ("Music", 10402),
+    ("Mystery", 9648),
+    ("Romance", 10749),
+    ("Science Fiction", 878),
+    ("TV Movie", 10770),
+    ("Thriller", 53),
+    ("War", 10752),
+    ("Western", 37),
+];
+
 /// The labels' primary genre (TMDB's film genre names) as its id. Never "Animation": that is `animated`.
 pub(crate) fn genre_named(name: &str) -> Option<u16> {
-    Some(match name {
-        "Action" => 28,
-        "Adventure" => 12,
-        "Animation" => 16,
-        "Comedy" => 35,
-        "Crime" => 80,
-        "Documentary" => 99,
-        "Drama" => 18,
-        "Family" => 10751,
-        "Fantasy" => 14,
-        "History" => 36,
-        "Horror" => 27,
-        "Music" => 10402,
-        "Mystery" => 9648,
-        "Romance" => 10749,
-        "Science Fiction" => 878,
-        "TV Movie" => 10770,
-        "Thriller" => 53,
-        "War" => 10752,
-        "Western" => 37,
-        _ => return None,
-    })
+    GENRE_NAMES.iter().find(|&&(n, _)| n == name).map(|&(_, id)| id)
+}
+
+/// A film genre id's name, for the ids `genre_named` gives; `None` for a series-only genre (kids, news, …).
+pub(crate) fn genre_name(id: u16) -> Option<&'static str> {
+    GENRE_NAMES.iter().find(|&&(_, g)| g == id).map(|&(name, _)| name)
 }
 
 const ANIMATION: u16 = 16;

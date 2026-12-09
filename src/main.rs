@@ -40,6 +40,7 @@ mod schema;
 mod search;
 mod series;
 mod store;
+mod stremio;
 mod studios;
 mod titles;
 mod tmdb;

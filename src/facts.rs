@@ -433,6 +433,15 @@ impl Facts {
         Some(self.columns.row(row))
     }
 
+    /// The TMDB id of the title of `media_type` whose IMDb id is `imdb`. A scan of the one column: a Stremio meta
+    /// request asks it once, and keeping a second index in step with the columns would cost more than it saves.
+    pub fn tmdb_of_imdb(&self, media_type: MediaType, imdb: &str) -> Option<u32> {
+        (0..self.len()).find_map(|row| {
+            let (kind, id) = self.key(row);
+            (kind == media_type && self.columns.imdb.get(row) == imdb.as_bytes()).then_some(id)
+        })
+    }
+
     /// A credited person, by Q-id.
     pub fn person(&self, qid: u32) -> Option<&Person> {
         self.people.binary_search_by_key(&qid, |(q, _)| *q).ok().map(|i| &self.people[i].1)
@@ -1186,6 +1195,14 @@ pub(crate) mod tests {
 
         // Nothing known is nothing known, not an error.
         assert_eq!(facts.get(2, MediaType::Movie), Some(Record::default()));
+    }
+
+    #[test]
+    fn a_title_is_found_by_its_imdb_id_within_its_type() {
+        let facts = Facts::from_bytes(SAMPLE.as_bytes()).unwrap();
+        assert_eq!(facts.tmdb_of_imdb(MediaType::Movie, "tt0000001"), Some(1));
+        assert_eq!(facts.tmdb_of_imdb(MediaType::Tv, "tt0000001"), None, "the id names a film");
+        assert_eq!(facts.tmdb_of_imdb(MediaType::Movie, "tt9999999"), None, "only the first id is kept");
     }
 
     #[test]
