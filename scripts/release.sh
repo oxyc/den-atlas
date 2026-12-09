@@ -149,5 +149,4 @@ fi
     echo "       logs: gh run view --repo $slug --log-failed" >&2
     exit 1
 }
-echo "v$version is signed and published. Deploy with:"
-echo "  ssh root@pve 'incus exec den -- env TUF_ROOT=/var/lib/den/sigstore den-update ${slug#*/}'"
+echo "v$version is signed and published. Deploy the new image (e.g. pull ghcr.io/$slug:$version)."

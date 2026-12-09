@@ -18,7 +18,7 @@ KEYLESS_ISSUER="https://token.actions.githubusercontent.com"
 
 # EVERY release request has a finite total deadline (curl --max-time) and a connect timeout, so a peer that
 # accepts the connection and then stalls cannot hang a bootstrap forever. The defaults match the deployed
-# sync (oxyc/den deploy/atlas-dataset-sync.sh): 60 s for the manifest and proofs, 300 s per blob. A timeout
+# sync script: 60 s for the manifest and proofs, 300 s per blob. A timeout
 # is a transport failure like any other: the immutable proof never downgrades to the migration proof on one
 # (only a real 404 does), and nothing leaves $STAGE, so ./data stays as it was.
 #   DEN_PROOF_TIMEOUT_SECS  manifest + proof requests, seconds   (default 60)
@@ -131,8 +131,8 @@ safe_name() {
 # with a ./data den-atlas cannot load.
 #
 # `store`, not `labels vectors`: the store carries the labels, both vector matrices, the cards and the
-# facets, and the blobs are retired (#113 §1.2). This is the SECOND copy of this guard — the first is the
-# pre-flight in oxyc/den's deploy/atlas-dataset-sync.sh, and that one was changed without this one, which
+# facets, and the blobs are retired. This is the SECOND copy of this guard — the first is the
+# pre-flight in the deployment's dataset sync script, and that one was changed without this one, which
 # is what a duplicated guard does. They move together or they fail in opposite directions: one refusing
 # every good release, the other accepting one it cannot serve.
 REQUIRED="store"

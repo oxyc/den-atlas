@@ -137,7 +137,7 @@ COPY --from=build /app/target/release/den-atlas /den-atlas
 COPY data /app/data
 EXPOSE 8080
 # scratch has no /etc/passwd, so the uid is numeric: 65532, the one every den addon image runs as
-# (distroless's `nonroot`). No HEALTHCHECK, deliberately: a periodic probe keeps an idle box awake, and
-# health is checked by the deploy (den/deploy/den-update.sh) against /health and /manifest.json.
+# (distroless's `nonroot`). No HEALTHCHECK, deliberately: a periodic probe keeps an idle host awake, and
+# health is checked by the deployment against /health and /manifest.json.
 USER 65532:65532
 ENTRYPOINT ["/den-atlas"]

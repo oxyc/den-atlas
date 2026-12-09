@@ -179,7 +179,7 @@ pub struct Request {
     /// Explicit Kid catalogue relevance band. Omit for Owner/Visitor and direct playback decisions.
     #[serde(default, rename = "kidAudience")]
     pub kid_audience: Option<crate::maturity::KidAudience>,
-    /// Only new titles (oxyc/den#161, `newness`): the pool holds titles out within `NEW_BEHIND`, titles due on a
+    /// Only new titles (`newness`): the pool holds titles out within `NEW_BEHIND`, titles due on a
     /// known day or month within `NEW_AHEAD`, and older series with a season in that window. Off by default, so
     /// the pool with it and without it can be compared before it becomes the default.
     #[serde(default)]

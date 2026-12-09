@@ -256,7 +256,7 @@ impl<'a> SeedFacets<'a> {
                 ))
             })(),
             // Optional, unlike the rest: a term production does not weigh cannot be a reason to refuse a
-            // store, and the producer has been dropping card sections (oxyc/den#118).
+            // store, and the producer has been dropping card sections.
             card_year: store.per_row::<i16>("card_year").unwrap_or(&[]),
             // Optional for the same reason: the regional term is a knob, not a reason to refuse a store.
             origin: (|| {

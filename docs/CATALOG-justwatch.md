@@ -3,10 +3,10 @@
 **Status:** ready to implement. **Owner:** den-atlas agent. **Author handoff:** scoped against the
 current Rust/axum den-atlas (not the stale ticket, which assumed a CF-Worker den-scout).
 
-## Why this lives in den-atlas (not den-scout)
+## Why this lives in den-atlas
 
-den-scout is the **private** addon: debrid token in the URL, `/configure`, `configurationRequired`,
-stream resolution. A public "trending on Netflix" catalog has the wrong posture there.
+Stream resolution is a separate addon's job. A public "trending on Netflix" catalog is discovery metadata
+and belongs in a tokenless addon.
 
 den-atlas is already the **public, tokenless discovery addon** (`resources:["dataset"]`, no
 `/configure`, no token, `configurationRequired:false`, "facts not tokens"). JustWatch trending is

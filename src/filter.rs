@@ -1,5 +1,5 @@
-//! `/index/filter/<movie|series|all>/…` — stackable filters over the corpus, for Den Web's Search
-//! (oxyc/den#133, oxyc/den#134): a selection of values from many kinds (genre, language, decade, a mood, a plot
+//! `/index/filter/<movie|series|all>/…` — stackable filters over the corpus, for Den Web's Search:
+//! a selection of values from many kinds (genre, language, decade, a mood, a plot
 //! axis, a person, a studio, a rating, …) AND-ed together — an item may OR several values of its kind,
 //! `country:FR|IT` — and three questions about it. `all` asks them of films and series together (`Scope`).
 //!

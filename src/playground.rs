@@ -1,4 +1,4 @@
-//! The tuning playground (oxyc/den#116): More Like This ranked by the SERVING scorer with any of its knobs
+//! The tuning playground: More Like This ranked by the SERVING scorer with any of its knobs
 //! overridden, each title shown with the signals that placed it.
 //!
 //! Off unless the operator sets `PLAYGROUND`, and then only beside `INDEX_QUERIES`. Off, every
