@@ -72,6 +72,7 @@
   <p class="note" id="note"></p>
   <p class="foot">In Den: Settings → Plugins → Add, paste this link.</p>
 </div>
+<div id="credits" class="foot"></div>
 </main>
 <script>
 // Den Atlas /configure — plaintext config (region + providers), no secrets to seal. The choice is a
@@ -132,6 +133,22 @@
     var u = $("url"); u.focus(); u.select();
     try { document.execCommand("copy"); } catch (e) {}
   }
+
+  // The sources this install credits (the manifest's `denAttribution`), each statement with its link in place.
+  // Read from the manifest so the page names exactly the sources the server is using — TMDB only when it is.
+  var manifest = location.pathname.replace(/configure\/?$/, "").replace(/\/?$/, "/") + "manifest.json";
+  fetch(manifest).then(function (r) { return r.json(); }).then(function (m) {
+    (m.denAttribution || []).forEach(function (a) {
+      var p = document.createElement("p"), at = a.text.indexOf(a.link);
+      if (at === -1) { p.textContent = a.text; }
+      else {
+        var link = document.createElement("a");
+        link.href = a.url; link.textContent = a.link; link.target = "_blank"; link.rel = "noopener";
+        p.append(a.text.slice(0, at), link, a.text.slice(at + a.link.length));
+      }
+      $("credits").appendChild(p);
+    });
+  }).catch(function () {});
 
   $("go").addEventListener("click", build);
   $("copy").addEventListener("click", copyURL);

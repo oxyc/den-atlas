@@ -68,9 +68,14 @@ struct Attribution {
 }
 
 const WIKIPEDIA: Attribution = Attribution {
-    text: "Discovery data (subgenres, moods, and “more like this”) is derived from Wikipedia article text, used under CC BY-SA 4.0 and modified.",
+    text: "Discovery data (subgenres, moods, and “more like this”) is derived from Wikipedia article text by Wikipedia contributors, used under CC BY-SA 4.0 and modified.",
     link: "CC BY-SA 4.0",
     url: "https://creativecommons.org/licenses/by-sa/4.0",
+};
+const TMDB: Attribution = Attribution {
+    text: "This product uses the TMDB API but is not endorsed or certified by TMDB.",
+    link: "TMDB",
+    url: "https://www.themoviedb.org",
 };
 const MOVIE_OF_THE_NIGHT: Attribution = Attribution {
     text:
@@ -109,13 +114,21 @@ struct Manifest {
 
 /// `title_search` adds the fuzzy title-search catalogs (one per type, `search` required, so a client that
 /// browses catalogs as rows skips them). `soon` adds each service's leaving and coming rows (Movie of the Night on).
-/// `airing` credits TVmaze, whose schedules `/airing/tv/<tmdbId>` serves. `index` (`INDEX_QUERIES`) is what a
+/// `airing` credits TVmaze, whose schedules `/airing/tv/<tmdbId>` serves. `tmdb` credits TMDB, which atlas reads
+/// when `TMDB_PROXY` names a proxy or the title search reads TMDB's daily export. `index` (`INDEX_QUERIES`) is what a
 /// meta for an IMDb id and the provider rows' `genre` extra are answered from.
 ///
 /// The `meta` resource is declared when anything answers it: the store for the IMDb ids it holds, and the store or
 /// the title search's export for the `tmdb:` ids the search catalog lists a title by when it knows no IMDb id.
 /// `idPrefixes` names exactly the ids that meta answers; with no meta it stays `["tt"]`, what it has always said.
-pub fn manifest_json(config: &Config, title_search: bool, soon: bool, airing: bool, index: bool) -> String {
+pub fn manifest_json(
+    config: &Config,
+    title_search: bool,
+    soon: bool,
+    airing: bool,
+    index: bool,
+    tmdb: bool,
+) -> String {
     // Region `auto` → each catalog accepts a `country` extra the app forwards; a fixed country needs none.
     let auto = config.region == Region::Auto;
     let mut catalogs: Vec<Catalog> = catalog::catalog_entries(&config.providers, soon)
@@ -169,6 +182,9 @@ pub fn manifest_json(config: &Config, title_search: bool, soon: bool, airing: bo
     if airing {
         den_attribution.push(TVMAZE);
     }
+    if tmdb || title_search {
+        den_attribution.push(TMDB);
+    }
     // Plain names only: the Den apps read `resources` as all strings or all objects, and a mix as neither.
     let meta = index || title_search;
     let mut resources = vec!["dataset", "catalog"];
@@ -204,6 +220,33 @@ pub fn manifest_json(config: &Config, title_search: bool, soon: bool, airing: bo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The manifest with TMDB off, which is what every test below that is not about TMDB's credit asks for.
+    fn manifest_json(config: &Config, title_search: bool, soon: bool, airing: bool, index: bool) -> String {
+        super::manifest_json(config, title_search, soon, airing, index, false)
+    }
+
+    /// TMDB's required sentence is in the manifest when atlas reads TMDB (a proxy, or the title search's export)
+    /// and only then.
+    #[test]
+    fn credits_tmdb_only_when_atlas_reads_it() {
+        let credits = |title_search: bool, tmdb: bool| -> Vec<String> {
+            let json =
+                super::manifest_json(&Config::default_config(), title_search, false, false, false, tmdb);
+            let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+            v["denAttribution"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|a| a["text"].as_str().unwrap().to_owned())
+                .collect()
+        };
+        let sentence = "This product uses the TMDB API but is not endorsed or certified by TMDB.";
+        assert!(!credits(false, false).iter().any(|t| t.contains("TMDB")));
+        assert!(credits(false, true).iter().any(|t| t == sentence));
+        assert!(credits(true, false).iter().any(|t| t == sentence), "the title search reads TMDB's export");
+        assert_eq!(credits(true, true).iter().filter(|t| t.contains("TMDB")).count(), 1, "credited once");
+    }
 
     #[test]
     fn catalogs_publish_the_tmdb_provider_id() {

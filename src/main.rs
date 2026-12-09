@@ -92,6 +92,8 @@ pub struct AppState {
     /// Index queries over the dataset (env `INDEX_QUERIES`, and a loaded dataset). `None` — off — 404s the
     /// `/index/…` routes.
     pub index: Option<Arc<queries::IndexQueries>>,
+    /// Whether atlas asks TMDB for anything (`TMDB_PROXY` names a proxy), which the manifest credits.
+    pub tmdb_proxy: bool,
     /// Box-local, refreshable maturity authorities (`MATURITY_PROVIDERS`). Their normalized cache lives only
     /// in `CACHE_DIR`; it is never part of the public dataset or a downloadable atlas artifact.
     pub maturity_providers: Arc<maturity_providers::Providers>,
@@ -173,6 +175,7 @@ impl AppState {
             library_embed_memo: cache::EmbedMemo::new(Duration::MAX, cache::LIBRARY_EMBED_MEMO_ENTRIES),
             titles: None,
             index: None,
+            tmdb_proxy: false,
             maturity_providers: maturity_providers::Providers::disabled(),
             motn: std::sync::Arc::new(motn::Motn::new(None, None)),
             tvmaze: std::sync::Arc::new(tvmaze::Tvmaze::off()),
@@ -570,6 +573,7 @@ async fn main() {
         ),
         titles: title_search,
         index,
+        tmdb_proxy: tmdb.as_ref().is_some_and(|t| t.asks()),
         maturity_providers: Arc::clone(&maturity_providers),
         motn,
         tvmaze: Arc::new(if std::env::var("TVMAZE").is_ok_and(|v| v == "0") {

@@ -390,6 +390,7 @@ async fn route(State(state): State<Arc<AppState>>, req: Request) -> Response {
                 state.motn.enabled(),
                 state.tvmaze.enabled(),
                 state.index.is_some(),
+                state.tmdb_proxy,
             ),
             "public, max-age=3600, stale-while-revalidate=600, stale-if-error=86400",
             None,
