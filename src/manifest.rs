@@ -1,5 +1,6 @@
 //! The addon manifest: the `dataset` resource (the Den app's feature store) plus the `catalog` resource
-//! (JustWatch "most popular" rows, which depend on `JW_PROVIDERS`). serde serializes struct fields in
+//! (JustWatch "most popular" rows, which depend on `JW_PROVIDERS`) and, when something answers it, the `meta`
+//! resource a stock Stremio client opens a title with (`stremio.rs`). serde serializes struct fields in
 //! declaration order; the body feeds the fnv ETag, so its bytes must be stable for a given config.
 
 use crate::catalog;
@@ -21,6 +22,15 @@ struct CatalogExtra {
     name: &'static str,
     #[serde(rename = "isRequired")]
     is_required: bool,
+    /// The values a client offers for the extra; omitted for a free one (`search`, `skip`, `country`).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    options: Vec<&'static str>,
+}
+
+impl CatalogExtra {
+    fn free(name: &'static str, is_required: bool) -> Self {
+        CatalogExtra { name, is_required, options: Vec::new() }
+    }
 }
 
 #[derive(Serialize)]
@@ -99,8 +109,13 @@ struct Manifest {
 
 /// `title_search` adds the fuzzy title-search catalogs (one per type, `search` required, so a client that
 /// browses catalogs as rows skips them). `soon` adds each service's leaving and coming rows (Movie of the Night on).
-/// `airing` credits TVmaze, whose schedules `/airing/tv/<tmdbId>` serves.
-pub fn manifest_json(config: &Config, title_search: bool, soon: bool, airing: bool) -> String {
+/// `airing` credits TVmaze, whose schedules `/airing/tv/<tmdbId>` serves. `index` (`INDEX_QUERIES`) is what a
+/// meta for an IMDb id and the provider rows' `genre` extra are answered from.
+///
+/// The `meta` resource is declared when anything answers it: the store for the IMDb ids it holds, and the store or
+/// the title search's export for the `tmdb:` ids the search catalog lists a title by when it knows no IMDb id.
+/// `idPrefixes` names exactly the ids that meta answers; with no meta it stays `["tt"]`, what it has always said.
+pub fn manifest_json(config: &Config, title_search: bool, soon: bool, airing: bool, index: bool) -> String {
     // Region `auto` → each catalog accepts a `country` extra the app forwards; a fixed country needs none.
     let auto = config.region == Region::Auto;
     let mut catalogs: Vec<Catalog> = catalog::catalog_entries(&config.providers, soon)
@@ -113,14 +128,18 @@ pub fn manifest_json(config: &Config, title_search: bool, soon: bool, airing: bo
             den_provider_id: e.package_ids.first().copied(),
             den_provider_ids: e.package_ids.to_vec(),
             extra: {
-                let mut extra = if auto {
-                    vec![CatalogExtra { name: "country", is_required: false }]
-                } else {
-                    Vec::new()
-                };
+                let mut extra = if auto { vec![CatalogExtra::free("country", false)] } else { Vec::new() };
                 // Stremio pages a catalog with `skip`. Declaring none left a client paging on scroll asking
                 // for the same first page forever, with nothing to tell it the row had ended.
-                extra.push(CatalogExtra { name: "skip", is_required: false });
+                extra.push(CatalogExtra::free("skip", false));
+                // Optional, so a client that sends none (the Den apps) gets the row as it always has.
+                if index {
+                    extra.push(CatalogExtra {
+                        name: "genre",
+                        is_required: false,
+                        options: crate::stremio::genre_options(),
+                    });
+                }
                 extra
             },
         })
@@ -132,7 +151,7 @@ pub fn manifest_json(config: &Config, title_search: bool, soon: bool, airing: bo
                 id: titles::CATALOG_ID.to_owned(),
                 name: titles::CATALOG_NAME.to_owned(),
                 heading: crate::heading::Heading::fixed("atlas.catalog.titles", titles::CATALOG_NAME),
-                extra: vec![CatalogExtra { name: "search", is_required: true }],
+                extra: vec![CatalogExtra::free("search", true)],
                 den_provider_id: None,
                 den_provider_ids: Vec::new(),
             });
@@ -150,15 +169,29 @@ pub fn manifest_json(config: &Config, title_search: bool, soon: bool, airing: bo
     if airing {
         den_attribution.push(TVMAZE);
     }
+    // Plain names only: the Den apps read `resources` as all strings or all objects, and a mix as neither.
+    let meta = index || title_search;
+    let mut resources = vec!["dataset", "catalog"];
+    let mut id_prefixes = Vec::new();
+    if meta {
+        resources.push("meta");
+    }
+    if index || !meta {
+        id_prefixes.push("tt");
+    }
+    if meta {
+        id_prefixes.push("tmdb:");
+    }
     let m = Manifest {
         id: "com.den.atlas",
         version: crate::release_version(),
         name: "Den Atlas",
         description: DESCRIPTION,
-        // dataset = the Den app's feature store; catalog = public "most popular" rows (JustWatch).
-        resources: vec!["dataset", "catalog"],
+        // dataset = the Den app's feature store; catalog = public "most popular" rows (JustWatch); meta = a title
+        // as the store describes it, for a stock Stremio client.
+        resources,
         types: vec!["movie", "series"],
-        id_prefixes: vec!["tt"],
+        id_prefixes,
         catalogs,
         // Configurable: /configure builds a `<region>_<providers>` install URL. Not *required* — a bare
         // …/manifest.json still serves the operator-default config, so existing installs keep working.
@@ -174,7 +207,7 @@ mod tests {
 
     #[test]
     fn catalogs_publish_the_tmdb_provider_id() {
-        let json = manifest_json(&Config::default_config(), false, false, false);
+        let json = manifest_json(&Config::default_config(), false, false, false, false);
         let v: serde_json::Value = serde_json::from_str(&json).unwrap();
         let cats = v["catalogs"].as_array().unwrap();
         let by = |id: &str| cats.iter().find(|c| c["id"] == id).unwrap_or_else(|| panic!("missing {id}"));
@@ -190,7 +223,8 @@ mod tests {
     #[test]
     fn catalogs_publish_headings_beside_the_legacy_names() {
         let value: serde_json::Value =
-            serde_json::from_str(&manifest_json(&Config::default_config(), true, true, false)).unwrap();
+            serde_json::from_str(&manifest_json(&Config::default_config(), true, true, false, false))
+                .unwrap();
         let catalogs = value["catalogs"].as_array().unwrap();
         let by = |id: &str| {
             catalogs.iter().find(|catalog| catalog["id"] == id).unwrap_or_else(|| panic!("missing {id}"))
@@ -221,34 +255,97 @@ mod tests {
                 .map(|a| a["text"].as_str().unwrap().to_owned())
                 .collect()
         };
-        let with_motn = texts(manifest_json(&Config::default_config(), false, true, false));
+        let with_motn = texts(manifest_json(&Config::default_config(), false, true, false, false));
         assert_eq!(with_motn.len(), 3);
         assert!(with_motn[0].contains("Wikipedia"));
         assert!(with_motn[1].contains("Movie of the Night"));
         assert!(with_motn[2].contains("JustWatch"));
-        let without = texts(manifest_json(&Config::default_config(), false, false, false));
+        let without = texts(manifest_json(&Config::default_config(), false, false, false, false));
         assert!(!without.iter().any(|t| t.contains("Movie of the Night")), "{without:?}");
         let none = Config { providers: Vec::new(), ..Config::default_config() };
-        assert_eq!(texts(manifest_json(&none, false, false, false)).len(), 1, "Wikipedia alone");
-        let airing = texts(manifest_json(&none, false, false, true));
+        assert_eq!(texts(manifest_json(&none, false, false, false, false)).len(), 1, "Wikipedia alone");
+        let airing = texts(manifest_json(&none, false, false, true, false));
         assert_eq!(airing.len(), 2);
         assert!(airing[1].contains("TVmaze") && airing[1].contains("CC BY-SA 4.0"), "{airing:?}");
         // Each link is a part of its statement, so a client can find it there.
         let v: serde_json::Value =
-            serde_json::from_str(&manifest_json(&Config::default_config(), false, true, true)).unwrap();
+            serde_json::from_str(&manifest_json(&Config::default_config(), false, true, true, false))
+                .unwrap();
         for a in v["denAttribution"].as_array().unwrap() {
             assert!(a["text"].as_str().unwrap().contains(a["link"].as_str().unwrap()), "{a}");
         }
+    }
+
+    /// `meta` is declared only when something answers it, as a plain name like the others, and `idPrefixes` names
+    /// the ids it answers: IMDb ids from the store, `tmdb:` ids from the store or the title search's export.
+    #[test]
+    fn meta_and_its_id_prefixes_follow_what_answers_them() {
+        let declared = |title_search: bool, index: bool| {
+            let v: serde_json::Value = serde_json::from_str(&manifest_json(
+                &Config::default_config(),
+                title_search,
+                false,
+                false,
+                index,
+            ))
+            .unwrap();
+            let names = |key: &str| -> Vec<String> {
+                v[key].as_array().unwrap().iter().map(|s| s.as_str().unwrap().to_owned()).collect()
+            };
+            (names("resources"), names("idPrefixes"))
+        };
+        assert_eq!(declared(false, false), (vec!["dataset".into(), "catalog".into()], vec!["tt".into()]));
+        let full =
+            (vec!["dataset".into(), "catalog".into(), "meta".into()], vec!["tt".into(), "tmdb:".into()]);
+        assert_eq!(declared(true, true), full);
+        assert_eq!(declared(false, true), full);
+        assert_eq!(
+            declared(true, false),
+            (vec!["dataset".into(), "catalog".into(), "meta".into()], vec!["tmdb:".into()]),
+            "without the store an IMDb id has no meta here"
+        );
+    }
+
+    /// The provider rows take an optional `genre` with the labels' genres as options when the indexes are on, and
+    /// no `genre` without them; the title search never takes one.
+    #[test]
+    fn provider_rows_take_an_optional_genre_with_the_indexes() {
+        let catalogs = |index: bool| {
+            let v: serde_json::Value =
+                serde_json::from_str(&manifest_json(&Config::default_config(), true, true, false, index))
+                    .unwrap();
+            v["catalogs"].as_array().unwrap().clone()
+        };
+        for catalog in catalogs(true) {
+            let genre = catalog["extra"].as_array().unwrap().iter().find(|e| e["name"] == "genre").cloned();
+            if catalog["id"] == titles::CATALOG_ID {
+                assert!(genre.is_none(), "{catalog}");
+                continue;
+            }
+            let genre = genre.unwrap_or_else(|| panic!("no genre on {}", catalog["id"]));
+            assert_eq!(genre["isRequired"], false, "a client sending none still gets the row");
+            let options = genre["options"].as_array().unwrap();
+            assert_eq!(options.len(), crate::recommend::GENRE_NAMES.len());
+            assert!(options.contains(&serde_json::json!("Drama")));
+        }
+        for catalog in catalogs(false) {
+            assert!(!catalog["extra"].as_array().unwrap().iter().any(|e| e["name"] == "genre"), "{catalog}");
+        }
+        // A free extra carries no options key at all.
+        let skip =
+            &catalogs(true)[0]["extra"].as_array().unwrap().iter().find(|e| e["name"] == "skip").cloned();
+        assert!(skip.as_ref().unwrap().get("options").is_none());
     }
 
     /// Title search is declared only when on, as a required `search` extra per type — required, so a
     /// client that shows catalogs as rows (the tvOS app's Browse) never tries to render it as one.
     #[test]
     fn title_search_catalogs_are_declared_only_when_on() {
-        let off = manifest_json(&Config::default_config(), false, false, false);
+        let off = manifest_json(&Config::default_config(), false, false, false, false);
         assert!(!off.contains(titles::CATALOG_ID));
         let on: serde_json::Value =
-            serde_json::from_str(&manifest_json(&Config::default_config(), true, false, false)).unwrap();
+            serde_json::from_str(&manifest_json(&Config::default_config(), true, false, false, false))
+                .unwrap();
         let search: Vec<&serde_json::Value> =
             on["catalogs"].as_array().unwrap().iter().filter(|c| c["id"] == titles::CATALOG_ID).collect();
         assert_eq!(search.len(), 2);
