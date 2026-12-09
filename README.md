@@ -1,5 +1,24 @@
 # den-atlas
 
+Den is a film and series app for Apple TV, iPhone, iPad, the browser and smart TVs. It is a client for your own
+Stremio-compatible sources: Den ships no content and no sources, and plays only from the addons you configure.
+**den-atlas is how Den finds things to watch**: a read-only addon that answers search, browse rows, "more like
+this" and the billboard from a dataset of derived labels and vectors. It plays nothing and keeps no per-user state.
+
+| Repository | What it is |
+|---|---|
+| [den-edge](https://github.com/oxyc/den-edge) | Den Web (browser and smart-TV app) and the relay that syncs a household's encrypted library |
+| [den-hearth](https://github.com/oxyc/den-hearth) | the self-hosted media node: streams from your addons, trailers, subtitles, remux |
+| **den-atlas** (this one) | the dataset addon: search, browse rows and "more like this" |
+| [den-dataset](https://github.com/oxyc/den-dataset) | builds the discovery dataset den-atlas serves |
+| [den-core](https://github.com/oxyc/den-core) | the shared library and sync rules, in Rust, for the Apple apps and Den Web |
+| [den-spec](https://github.com/oxyc/den-spec) | the wire formats and test vectors the others are held to |
+| [den-mcp](https://github.com/oxyc/den-mcp) | the MCP server that lets an assistant search Den and, with consent, queue library changes |
+
+To work on it, see [CONTRIBUTING.md](CONTRIBUTING.md); to report a vulnerability, [SECURITY.md](SECURITY.md).
+
+## What is inside
+
 A self-hosted **dataset addon** for Den. It holds the shared **feature
 store** — derived labels (genre / subgenre / mood) + quantized semantic vectors for the whole catalog —
 and **answers queries against it**: similar titles, category and facet rows, search, the billboard.
