@@ -1,4 +1,4 @@
-//! `/index/filter/<movie|series|all>/people.json` and `people/counts.json` (oxyc/den#136): the people credited
+//! `/index/filter/<movie|series|all>/people.json` and `people/counts.json`: the people credited
 //! on the titles a selection matches, filtered by what Wikidata states about them, most prominent first.
 //!
 //! # Two lists, one grammar

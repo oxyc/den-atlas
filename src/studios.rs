@@ -1,4 +1,4 @@
-//! The iconic studios (oxyc/den#132): the production companies a viewer browses by, for a studio link in a
+//! The iconic studios: the production companies a viewer browses by, for a studio link in a
 //! title's detail header and a row of the studio's titles.
 //!
 //! Which studios they are is a hand-kept list in den-dataset (`data/iconic-studios.json`), because no measure

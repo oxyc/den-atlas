@@ -14,7 +14,7 @@
 //!
 //! One caveat, because it decides where the dataset should live: mapping a file on **tmpfs** buys none of
 //! that. tmpfs pages *are* RAM and are charged to the cgroup, so the store would simply be resident.
-//! `/var/lib/den/atlas-data` is tmpfs today; moving it to disk is what makes this pay (oxyc/den#113).
+//! `/var/lib/den/atlas-data` is tmpfs in the author's deployment; moving it to disk is what makes this pay.
 
 use den_store::{Store, StoreError, StoreTable};
 use memmap2::Mmap;

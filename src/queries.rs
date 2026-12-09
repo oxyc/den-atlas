@@ -2,7 +2,7 @@
 //! and More Like This — and the Wikidata facts `/recommend` reads beside them. The indexes load as atlas
 //! starts (`load_at_start`) and stay for the life of the process. They used to be released after ten idle
 //! minutes to spare their ~80 MB, which made the first query after every quiet spell pay the load: 1.6 s
-//! measured on the homelab against 0.2 s warm, on a container with ~750 MB of its limit to spare.
+//! measured on a small host against 0.2 s warm, on a container with ~750 MB of its limit to spare.
 //!
 //! # One artifact
 //!

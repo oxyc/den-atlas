@@ -1,4 +1,4 @@
-//! TMDB's vote count and score for each store row (oxyc/den#118), out of what `tmdb.rs` keeps.
+//! TMDB's vote count and score for each store row, out of what `tmdb.rs` keeps.
 //!
 //! Browse row order is a vote count, `/recommend` rates a title with a score, and the store no longer carries
 //! either: the dataset is public and TMDB's numbers may not be published. `tmdb.rs` fetches them on the box and

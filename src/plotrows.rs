@@ -492,7 +492,7 @@ impl Cards {
 /// **`card_poster` is optional and the rest are not**, which is the asymmetry to keep. A poster is one
 /// field of a card and the clients have two other ways to get one — den-edge's batch metadata route, and
 /// the metahub URL the Stremio metas already carry — so its absence costs artwork. Reading it with `?`
-/// cost the entire map: the producer is dropping the section (oxyc/den#118), and a store published
+/// cost the entire map: the producer is dropping the section, and a store published
 /// against that version of this function would have emptied every plot row and left search with no
 /// display titles, while `/health` stayed green. A title and a name, by contrast, are what a card IS.
 pub fn cards_from_store(store: &Arc<MappedStore>) -> Result<Cards, String> {
@@ -1117,7 +1117,7 @@ pub(crate) mod tests {
         }
     }
 
-    /// A store with no `card_poster` section still has cards — the producer is dropping it (oxyc/den#118).
+    /// A store with no `card_poster` section still has cards — the producer is dropping it.
     ///
     /// Written because the failure this prevents is invisible from the outside. `cards_from_store` read
     /// the section with `?`, so a poster-less store returned `Err` before building a single card; the

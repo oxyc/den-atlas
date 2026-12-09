@@ -1,6 +1,6 @@
 # den-atlas
 
-A self-hosted **dataset addon** for [Den](https://github.com/oxyc/den). It holds the shared **feature
+A self-hosted **dataset addon** for Den. It holds the shared **feature
 store** — derived labels (genre / subgenre / mood) + quantized semantic vectors for the whole catalog —
 and **answers queries against it**: similar titles, category and facet rows, search, the billboard.
 
@@ -16,8 +16,7 @@ Den (Apple TV) ──GET /manifest.json──►  atlas   { resources: ["dataset
                ──GET /index/query.json?q=─►     { parse, hits }
 ```
 
-It implements the Den **`dataset`** resource (the Stremio superset — see the Den repo's
-`tickets/EPIC-feature-provider-addon.md`, FP-1). A plain Stremio client ignores the unknown resource, so
+It implements the Den **`dataset`** resource (a superset of the Stremio addon protocol). A plain Stremio client ignores the unknown resource, so
 installing Atlas there is harmless; only Den acts on it.
 
 ## Facts, not tokens
@@ -358,7 +357,7 @@ pins url → canonical url pairs a client can test against.
 The iconic studios are the production companies a viewer browses by — a house style (Ghibli, Aardman, Hammer)
 or a curation (A24, Searchlight). They are a hand-kept list in den-dataset (`data/iconic-studios.json`), because
 no measure over plots or credits finds the curatorial labels, and reach atlas as the store's optional `studio_*`
-sections (den-spec `wire/store-v2.md`, oxyc/den#132). One studio is often several Wikidata items (Toho and Toho
+sections (den-spec `wire/store-v2.md`). One studio is often several Wikidata items (Toho and Toho
 Animation, HBO and HBO Films); a title crediting any of them is the studio's, and the studio is named by its own
 item.
 
@@ -508,8 +507,8 @@ exactly:
 nix run nixpkgs#rustfmt -- --edition 2021 --check $(git ls-files '*.rs')
 ```
 Worth doing before every push. Two releases in a row built nothing because a wrapped expression was left in
-a shape rustfmt disagreed with: `docker-publish` never produced an image, and `den-update` then correctly
-reported the box was already at the previous digest — a failure that reads as "nothing to deploy" rather
+a shape rustfmt disagreed with: `docker-publish` never produced an image, and the deployment's updater then correctly
+reported it was already at the previous digest — a failure that reads as "nothing to deploy" rather
 than as a broken build. Checking line widths by hand does not substitute: rustfmt also JOINS short wrapped
 lines and SPLITS long array literals, neither of which a width check can predict.
 `fetch-dataset.sh` is anonymous (needs curl, [cosign](https://docs.sigstore.dev/cosign/system_config/installation/),
@@ -546,18 +545,16 @@ docker run -d --name den-atlas -p 8080:8080 --read-only \
 `docker build -t den-atlas .` bakes whatever is in `./data` into the image instead.
 
 ## Deploy
-The live deployment is the Den homelab box: a Podman Quadlet unit (`deploy/quadlet/den-atlas.container`)
-from the den repo's `deploy/`, whose `deploy/README.md` covers provisioning, the health-gated updater and
-rollback.
+Run the image under any container runtime. It needs no capabilities, so run it with a read-only root
+filesystem as an unprivileged user (uid 65532) and a memory cap of about 256 MiB.
 
-- `ghcr.io/oxyc/den-atlas`, host port **8081** → 8080, 256 MiB memory cap, read-only root filesystem,
-  every capability dropped, uid 65532; environment from `/etc/den/env/den-atlas.env`.
-- The dataset is bind-mounted **read-only** from `/var/lib/den/atlas-data` at `/app/data`, kept current
-  by the `atlas-dataset-sync` timer, which restarts atlas only when the release actually changed.
-- Image updates go through `den-update`: a new `:latest` is proved against `/health` and `/manifest.json`
-  in a throwaway container before its digest is pinned, and a failed proof rolls back.
-- `EMBED_URL=http://den-embed:8080` over the shared Podman network enables `POST /embed`. This remains the
-  production path; see [`docs/EMBED-MIGRATION.md`](docs/EMBED-MIGRATION.md) for the unactivated local path.
+- Mount the dataset read-only at `/app/data` and refresh it with `scripts/fetch-dataset.sh` (from a timer, for
+  example), restarting atlas only when the release changed.
+- Configure it through the environment variables in [`.env.example`](.env.example).
+- Pull a new image (`ghcr.io/oxyc/den-atlas:<tag>`), check `/health` and `/manifest.json` report the expected
+  version, and keep the previous digest to roll back to.
+- `EMBED_URL` (for example `http://den-embed:8080` on a shared container network) enables `POST /embed`; see
+  [`docs/EMBED-MIGRATION.md`](docs/EMBED-MIGRATION.md) for the unactivated local path.
 
 **Release images.** Main CI builds `ghcr.io/oxyc/den-atlas:candidate-<sha>` for every main commit while its
 tests run, starts it and checks `/manifest.json` reports `VERSION`, scans it, and records its digest. It also
@@ -575,8 +572,7 @@ retest. Publishing either optional package does not enable Atlas's in-process en
 
 `docker-publish` also runs every Monday: the weekly run rebuilds the newest `v*` tag (never `main`) from its
 digest-pinned bases with refreshed OS packages and no build cache, and publishes it as
-`:X.Y.Z-patch.<date>.<run>` and `:latest`, so package fixes reach the box between releases through
-`den-update`'s probe and rollback like any release. Dependabot updates the pinned toolchain/base digests. The
+`:X.Y.Z-patch.<date>.<run>` and `:latest`, so package fixes reach deployments between releases like any release. Dependabot updates the pinned toolchain/base digests. The
 workflow fails if the newest tag predates the candidate pipeline (no `VERSION` file); cut one release first.
 Trivy scans each image before `:latest` moves: a CRITICAL with a fix available fails the run (on the
 weekly rebuild only in OS packages, the part a rebuild can fix), and fixable HIGH and CRITICAL findings go

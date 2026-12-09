@@ -1,5 +1,5 @@
-//! TMDB's vote counts, scores and credits for the corpus, fetched on the box and kept in `CACHE_DIR`
-//! (oxyc/den#118). `ratings.rs` and `characters.rs` build their indexes from what this keeps.
+//! TMDB's vote counts, scores and credits for the corpus, fetched on the host and kept in `CACHE_DIR`.
+//! `ratings.rs` and `characters.rs` build their indexes from what this keeps.
 //!
 //! # The rules — read these before using anything this module holds
 //!

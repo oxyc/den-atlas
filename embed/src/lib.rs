@@ -139,7 +139,7 @@ struct Config {
 /// A malformed value is REPORTED, not silently replaced: `IDLE_UNLOAD_SECS='600s'` parsed
 /// as nothing and fell back to 0, which means always-warm — ~1 GB resident forever, the exact
 /// opposite of what the operator asked for, with no line anywhere saying so. That value lives in
-/// /etc/den/env on the box, outside this repo, so nothing reviews it either.
+/// the deployment's environment, outside this repo, so nothing reviews it either.
 ///
 /// `max` matters as much as `min`: several of these bound memory, and an out-of-range value silently
 /// restores the failure the bound exists to prevent (`MAX_TOKENS=8192` is the OOM again).
@@ -1228,34 +1228,33 @@ extern "C" {
 ///
 /// Configurable because it is coupled to the container's stop timeout, which is set outside this
 /// binary: raise one and you must raise the other. The default is what is safe with no stop timeout
-/// configured at all. The quadlet does set `--stop-timeout=25`, but that file only lands when someone
-/// re-runs the provisioner, and the drain must not depend on it having done so.
+/// configured at all. A deployment may set a longer stop timeout (for example `--stop-timeout=25`), but
+/// the drain must not depend on it having been applied.
 ///
 /// The binary is PID 1 in its container (`ENTRYPOINT` exec form), and PID 1 gets no default
-/// terminate action — so without a handler SIGTERM was ignored entirely and podman waited its full
+/// terminate action — so without a handler SIGTERM was ignored entirely and the runtime waited its full
 /// stop timeout before SIGKILLing: a guaranteed ~10s of downtime on every deploy and auto-update,
-/// with every in-flight embed cut. Under podman's DEFAULT 10s rather than the quadlet's 25s, for the
+/// with every in-flight embed cut. Sized to the runtime's DEFAULT 10s stop timeout, for the
 /// reason above; an embed is milliseconds warm and ~1.3s cold, so this is generous.
 const DEFAULT_DRAIN_GRACE: Duration = Duration::from_secs(8);
 
 // The default must finish before the smallest external stop timeout that can apply — podman's and
-// docker's default 10s, which applies whenever the quadlet has not reached the box. A test only
+// docker's default 10s, which applies whenever no longer stop timeout is configured. A test only
 // guards what someone remembers to run; this fails the build. `MAX_DRAIN_GRACE` is what bounds an
 // operator override, since this assert cannot see one.
 const _: () = assert!(DEFAULT_DRAIN_GRACE.as_secs() < 10);
 
 /// The largest grace that can still finish before something outside kills us.
 ///
-/// Sized against podman's DEFAULT 10s, not against the quadlet's `--stop-timeout=25`.
+/// Sized against the container runtime's DEFAULT 10s stop timeout, not against a longer one a
+/// deployment may configure.
 ///
-/// The box now does carry that 25s (it did not for most of the time this was written — `podman
-/// inspect` reported 10 while the repo said 25, and a grace of 10..=25 was therefore a value this
-/// binary accepted and advertised as safe while being a guaranteed SIGKILL mid-drain). It stays
-/// sized to the default anyway: this binary also runs under plain `docker run`, under compose, and
-/// on any box provisioned before that line landed, and it cannot see which. A ceiling that is
-/// correct everywhere beats one that is correct where someone remembered to re-provision.
+/// A grace above the timeout actually in force is a guaranteed SIGKILL mid-drain. This binary runs under
+/// plain `docker run`, under compose and under podman units, and it cannot see which stop timeout
+/// applies. A ceiling that is correct everywhere beats one that is correct where someone remembered to
+/// configure it.
 ///
-/// Strictly below, not equal: podman starts its clock at the signal and kills at the timeout, so a
+/// Strictly below, not equal: the runtime starts its clock at the signal and kills at the timeout, so a
 /// grace equal to it loses by however long the deadline takes to fire. Raising this needs the
 /// container's stop timeout raised FIRST, and this binary has no way to check that — which is why
 /// the conservative number is the one compiled in.

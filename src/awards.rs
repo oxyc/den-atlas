@@ -1,4 +1,4 @@
-//! Awards (oxyc/den#135): the ceremonies a title won or was nominated at — the Academy Awards, the Cannes Film
+//! Awards: the ceremonies a title won or was nominated at — the Academy Awards, the Cannes Film
 //! Festival — for a title's detail and the filter's `award` and `won` kinds.
 //!
 //! The store carries them as its optional `award_*` and `ceremony_*` sections (den-spec `wire/store-v2.md`
