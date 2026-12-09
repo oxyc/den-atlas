@@ -110,6 +110,10 @@ struct Manifest {
     /// The sources this install's data comes from, credited by the client that shows it (den-spec attribution-v1).
     #[serde(rename = "denAttribution")]
     den_attribution: Vec<Attribution>,
+    /// What this addon offers (den-spec capabilities-v1 §5), the name clients used to infer from `com.den.atlas`.
+    /// Stock Stremio clients ignore it.
+    #[serde(rename = "denCapabilities")]
+    den_capabilities: [&'static str; 1],
 }
 
 /// `title_search` adds the fuzzy title-search catalogs (one per type, `search` required, so a client that
@@ -213,6 +217,7 @@ pub fn manifest_json(
         // …/manifest.json still serves the operator-default config, so existing installs keep working.
         behavior_hints: BehaviorHints { configurable: true, configuration_required: false },
         den_attribution,
+        den_capabilities: ["dataset"],
     };
     serde_json::to_string(&m).unwrap()
 }
@@ -378,6 +383,42 @@ mod tests {
         let skip =
             &catalogs(true)[0]["extra"].as_array().unwrap().iter().find(|e| e["name"] == "skip").cloned();
         assert!(skip.as_ref().unwrap().get("options").is_none());
+    }
+
+    /// den-spec capabilities-v1 §5: `["dataset"]` whatever the config, and nothing else in the manifest changes —
+    /// every key a client from before the field reads is still there.
+    #[test]
+    fn declares_the_dataset_capability_beside_the_existing_keys() {
+        for (title_search, soon, airing, index) in [(false, false, false, false), (true, true, true, true)] {
+            let v: serde_json::Value = serde_json::from_str(&manifest_json(
+                &Config::default_config(),
+                title_search,
+                soon,
+                airing,
+                index,
+            ))
+            .unwrap();
+            assert_eq!(v["denCapabilities"], serde_json::json!(["dataset"]));
+            assert_eq!(v["id"], "com.den.atlas");
+            let mut keys: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
+            keys.sort_unstable();
+            assert_eq!(
+                keys,
+                [
+                    "behaviorHints",
+                    "catalogs",
+                    "denAttribution",
+                    "denCapabilities",
+                    "description",
+                    "id",
+                    "idPrefixes",
+                    "name",
+                    "resources",
+                    "types",
+                    "version"
+                ]
+            );
+        }
     }
 
     /// Title search is declared only when on, as a required `search` extra per type — required, so a
