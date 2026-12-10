@@ -136,11 +136,13 @@ type SimilarKey = (Key, bool, crate::maturity::Policy, u64);
 /// More Like This answers and row orders kept at most: bounded, and simply started over when full. Both are small
 /// (a row order is at most a few thousand titles, an answer at most `den_index::MAX_ROW` ids).
 /// The bound is on ENTRIES, not bytes, and the entries vary enormously: on the shipped corpus `tone=bleak`
-/// is 1,599 titles and `chronology=linear` is 31,627, at 8 bytes each. 256 of the largest would be 65 MB,
+/// is 1,599 titles and `chronology=linear` is 31,627, at 8 bytes each. 1024 of the largest would be 260 MB,
 /// but a handful of axis values are that broad and the ordinary row is a few hundred titles, and a full map
-/// starts over.
+/// starts over. The row bound has to hold every row a home screen draws at once: the plot-axis rows, each with
+/// its `|likely` tier, and the mood and subgenre rows (75 labels, for films and for series), or one screen
+/// starts the map over and every row is worked out again.
 const SIMILAR_MEMO: usize = 4096;
-const ROW_MEMO: usize = 256;
+const ROW_MEMO: usize = 1024;
 /// Admission bitsets kept at most: ~7.5 KB each, and a household has a handful of profiles.
 const ADMISSION_MEMO: usize = 32;
 /// An admission bitset's memo key: the policy, and the maturity generation it was worked out under.
