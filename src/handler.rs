@@ -3924,7 +3924,6 @@ mod tests {
                     moviedb,
                     title: imdb.to_owned(),
                     rank,
-                    rating: None,
                     year: None,
                     at: None,
                 };
@@ -6187,7 +6186,6 @@ mod tests {
                     moviedb: Some(id),
                     title: provider.to_owned(),
                     rank: 0,
-                    rating: None,
                     year: None,
                     at: None,
                 }]
@@ -6668,7 +6666,6 @@ mod tests {
                 moviedb: Some(42),
                 title: "A".into(),
                 rank: 0,
-                rating: None,
                 year: None,
                 at: None,
             }])
@@ -6733,7 +6730,6 @@ mod tests {
                 moviedb: Some(42),
                 title: "A".into(),
                 rank: 0,
-                rating: None,
                 year: None,
                 at: None,
             }])

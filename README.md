@@ -409,8 +409,8 @@ quality, multiplied by the library's taste and discounted where the library's ow
 reaches. It describes each title from what atlas holds, all of it out of the one store: the labels, the
 country/language/year/vote columns, and the Wikidata facts; a candidate's `hint` (release
 date, genres, countries, popularity, rating and votes) fills only what those leave unknown. Rating hints affect only
-that response: Atlas never writes them to catalogs, its dataset or replay fixtures. Existing upstream scores,
-including JustWatch's IMDb scores, remain in Atlas's own catalog output. `unjudged` names the 20
+that response: Atlas never writes them to catalogs, its dataset or replay fixtures, and its catalog rows
+carry no rating at all. `unjudged` names the 20
 titles atlas knows nothing about that are most worth describing; a client that can describe them asks again
 with their hints, since an undescribed title is dropped once enough are judged. `library` is
 `[{type,id,weight,at,hint?}]`,

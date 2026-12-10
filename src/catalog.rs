@@ -871,7 +871,6 @@ pub fn aggregate_inverse_rank(lists: &[Vec<TrendingItem>]) -> Vec<TrendingItem> 
                 moviedb: r.moviedb,
                 title: r.title.clone(),
                 rank: i,
-                rating: r.rating,
                 year: r.year,
                 at: r.at,
             }
@@ -883,13 +882,7 @@ pub fn aggregate_inverse_rank(lists: &[Vec<TrendingItem>]) -> Vec<TrendingItem> 
 fn led_by(lead: Vec<TrendingItem>, rest: Vec<TrendingItem>) -> Vec<TrendingItem> {
     let mut items = lead;
     for item in rest {
-        if let Some(held) = items.iter_mut().find(|held| held.imdb == item.imdb) {
-            // The leading Movie of the Night chart carries no attributable score. If JustWatch also named the
-            // title, keep its explicitly sourced IMDb rating without changing the chart's rank or title.
-            if held.rating.is_none() {
-                held.rating = item.rating;
-            }
-        } else {
+        if !items.iter().any(|held| held.imdb == item.imdb) {
             items.push(item);
         }
     }
@@ -964,11 +957,6 @@ pub fn render_metas(items: &[TrendingItem], stremio_type: &str, posters: Option<
             if let Some(path) = poster_path(posters, media_type, it.moviedb) {
                 m["posterPath"] = serde_json::json!(path);
             }
-            // JustWatch's IMDb score → the Den card's star (the app maps `imdbRating` → voteAverage; a
-            // detail visit later upgrades it to the OMDb/IMDb value). Emitted as a string, Stremio-style.
-            if let Some(rating) = it.rating {
-                m["imdbRating"] = serde_json::json!(format!("{rating:.1}"));
-            }
             // Original release year → the card year (Stremio `releaseInfo`; the app reads its first 4 digits).
             if let Some(year) = it.year {
                 m["releaseInfo"] = serde_json::json!(year.to_string());
@@ -994,14 +982,12 @@ mod tests {
 
     #[test]
     fn a_kept_list_leads_a_row_and_justwatch_follows_without_repeats() {
-        let mut duplicate = item("tt2", "Top again", 1);
-        duplicate.rating = Some(7.4);
-        let led = led_by(vec![item("tt2", "Top", 0)], vec![item("tt1", "Other", 0), duplicate]);
+        let led =
+            led_by(vec![item("tt2", "Top", 0)], vec![item("tt1", "Other", 0), item("tt2", "Top again", 1)]);
         assert_eq!(
             led.iter().map(|i| (i.imdb.as_str(), i.rank)).collect::<Vec<_>>(),
             vec![("tt2", 0), ("tt1", 1)]
         );
-        assert_eq!(led[0].rating, Some(7.4), "the duplicate's attributable JustWatch IMDb score survives");
     }
 
     fn item(imdb: &str, title: &str, rank: usize) -> TrendingItem {
@@ -1011,7 +997,6 @@ mod tests {
             moviedb: imdb.trim_start_matches("tt").parse::<i64>().ok().map(|n| 41 + n),
             title: title.into(),
             rank,
-            rating: None,
             year: None,
             at: None,
         }
