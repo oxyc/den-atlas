@@ -752,9 +752,6 @@ pub fn trending(shows: &[Show], series: bool) -> Vec<TrendingItem> {
             moviedb: Some(i64::from(s.tmdb)),
             title: s.title.clone(),
             rank,
-            // Movie of the Night's score is an average of several unnamed online sources. The catalog field is
-            // explicitly `imdbRating`, so only JustWatch's sourced IMDb score may occupy it.
-            rating: None,
             year: s.year,
             // The one source here that knows a date: when this title lands on the service, or leaves it.
             at: s.at,
@@ -1197,7 +1194,6 @@ mod tests {
             items.iter().map(|i| (i.imdb.as_str(), i.rank)).collect::<Vec<_>>(),
             vec![("tt11561116", 0)]
         );
-        assert_eq!(items[0].rating, None, "a multi-source aggregate is not relabeled as IMDb");
         assert_eq!(trending(&[series], true)[0].moviedb, Some(322_428));
     }
 

@@ -41,8 +41,6 @@ pub struct TrendingItem {
     pub moviedb: Option<i64>,
     pub title: String,
     pub rank: usize,
-    /// IMDb score from JustWatch's own `scoring` (free — same response), surfaced as the card rating.
-    pub rating: Option<f64>,
     /// Original release year from JustWatch (free — same response), surfaced as the card year.
     pub year: Option<i64>,
     /// When it arrives on the service, or leaves it — Unix seconds, and only the leaving and coming charts
@@ -105,7 +103,7 @@ const MAX_BODY: usize = 4 << 20; // cap the response body (a hostile/huge reply 
 // Mirrors rleroi/Stremio-Streaming-Catalogs-Addon's GetPopularTitles (only the fields we use).
 const QUERY: &str = r#"query GetPopularTitles($country: Country!, $first: Int!, $popularTitlesSortBy: PopularTitlesSorting!, $packages: [String!], $objectTypes: [ObjectType!]) {
   popularTitles(country: $country, first: $first, sortBy: $popularTitlesSortBy, filter: { objectTypes: $objectTypes, packages: $packages }) {
-    edges { node { content(country: $country, language: "en") { title originalReleaseYear externalIds { imdbId tmdbId } scoring { imdbScore } } } }
+    edges { node { content(country: $country, language: "en") { title originalReleaseYear externalIds { imdbId tmdbId } } } }
   }
 }"#;
 
@@ -122,8 +120,8 @@ const QUERY: &str = r#"query GetPopularTitles($country: Country!, $first: Int!, 
 const NEW_QUERY: &str = r#"query GetNewTitles($country: Country!, $filter: TitleFilter, $first: Int!) {
   newTitles(country: $country, filter: $filter, first: $first) {
     edges { node { __typename
-      ... on MovieOrShowOrSeason { content(country: $country, language: "en") { title originalReleaseYear externalIds { imdbId tmdbId } scoring { imdbScore } } }
-      ... on Season { show { content(country: $country, language: "en") { title originalReleaseYear externalIds { imdbId tmdbId } scoring { imdbScore } } } }
+      ... on MovieOrShowOrSeason { content(country: $country, language: "en") { title originalReleaseYear externalIds { imdbId tmdbId } } }
+      ... on Season { show { content(country: $country, language: "en") { title originalReleaseYear externalIds { imdbId tmdbId } } } }
     } }
   }
 }"#;
@@ -229,7 +227,6 @@ struct Content {
     original_release_year: Option<i64>,
     #[serde(rename = "externalIds")]
     external_ids: Option<ExternalIds>,
-    scoring: Option<Scoring>,
 }
 #[derive(Deserialize)]
 struct ExternalIds {
@@ -238,12 +235,6 @@ struct ExternalIds {
     #[serde(rename = "tmdbId")]
     tmdb_id: Option<String>,
 }
-#[derive(Deserialize)]
-struct Scoring {
-    #[serde(rename = "imdbScore")]
-    imdb_score: Option<f64>,
-}
-
 /// A parsed chart: the usable items, plus how many edges the document actually carried.
 ///
 /// The edge count is what makes a PARTIAL schema change visible. Dropping a bad edge rather than
@@ -288,10 +279,9 @@ pub fn parse_popular(body: &str) -> Chart {
             _ => continue,
         };
         let moviedb = ext.and_then(|x| x.tmdb_id).and_then(|s| s.parse::<i64>().ok());
-        let rating = content.scoring.and_then(|s| s.imdb_score);
         let year = content.original_release_year;
         let rank = out.len();
-        out.push(TrendingItem { imdb, moviedb, title, rank, rating, year, at: None });
+        out.push(TrendingItem { imdb, moviedb, title, rank, year, at: None });
     }
     Chart { items: out, present: true, edges: total }
 }
@@ -368,7 +358,6 @@ struct NewContent {
     original_release_year: Option<i64>,
     #[serde(rename = "externalIds")]
     external_ids: Option<ExternalIds>,
-    scoring: Option<Scoring>,
 }
 
 /// Parse an arrivals body into items, **most recently added first** (the service's own order, preserved — that
@@ -417,15 +406,7 @@ pub fn parse_new_titles(body: &str, want: ObjectType) -> Vec<TrendingItem> {
         }
         let moviedb = ext.and_then(|x| x.tmdb_id).and_then(|s| s.parse::<i64>().ok());
         let rank = out.len();
-        out.push(TrendingItem {
-            imdb,
-            moviedb,
-            title,
-            rank,
-            rating: content.scoring.and_then(|s| s.imdb_score),
-            year: content.original_release_year,
-            at: None,
-        });
+        out.push(TrendingItem { imdb, moviedb, title, rank, year: content.original_release_year, at: None });
     }
     out
 }
@@ -640,8 +621,8 @@ mod tests {
     /// The real shapes seen from JustWatch FI: a Movie, a Season (whose own ids are useless), the same show
     /// recurring from a second season drop, and an entry with no IMDb id.
     const NEW_FIXTURE: &str = r#"{"data":{"newTitles":{"edges":[
-      {"node":{"__typename":"Movie","content":{"title":"Aquaman","originalReleaseYear":2018,"externalIds":{"imdbId":"tt1477834","tmdbId":"297802"},"scoring":{"imdbScore":6.9}}}},
-      {"node":{"__typename":"Season","content":{"title":"Season 1","externalIds":{"imdbId":null,"tmdbId":"326119:1"}},"show":{"content":{"title":"Thunder 3","originalReleaseYear":2026,"externalIds":{"imdbId":"tt43589481","tmdbId":"326119"},"scoring":{"imdbScore":7.1}}}}},
+      {"node":{"__typename":"Movie","content":{"title":"Aquaman","originalReleaseYear":2018,"externalIds":{"imdbId":"tt1477834","tmdbId":"297802"}}}},
+      {"node":{"__typename":"Season","content":{"title":"Season 1","externalIds":{"imdbId":null,"tmdbId":"326119:1"}},"show":{"content":{"title":"Thunder 3","originalReleaseYear":2026,"externalIds":{"imdbId":"tt43589481","tmdbId":"326119"}}}}},
       {"node":{"__typename":"Show","content":{"title":"NoImdb","externalIds":{"imdbId":null,"tmdbId":"320938"}}}},
       {"node":{"__typename":"Season","content":{"title":"Season 9","externalIds":{"imdbId":null,"tmdbId":"326119:9"}},"show":{"content":{"title":"Thunder 3","externalIds":{"imdbId":"tt43589481","tmdbId":"326119"}}}}},
       {"node":{"__typename":"Movie","content":{"title":"Crawl","originalReleaseYear":2019,"externalIds":{"imdbId":"tt8364368","tmdbId":"570670"}}}}
@@ -701,14 +682,14 @@ mod tests {
     }
 
     const FIXTURE: &str = r#"{"data":{"popularTitles":{"edges":[
-      {"node":{"content":{"title":"Alpha","originalReleaseYear":1999,"externalIds":{"imdbId":"tt0000001","tmdbId":"1397385"},"scoring":{"imdbScore":7.4}}}},
+      {"node":{"content":{"title":"Alpha","originalReleaseYear":1999,"externalIds":{"imdbId":"tt0000001","tmdbId":"1397385"}}}},
       {"node":{"content":{"title":"NoId","externalIds":{"imdbId":null}}}},
       {"node":{"content":{"title":"Bad","externalIds":{"imdbId":"nope"}}}},
-      {"node":{"content":{"title":"Beta","externalIds":{"imdbId":"tt0000002","tmdbId":null},"scoring":{"imdbScore":null}}}}
+      {"node":{"content":{"title":"Beta","externalIds":{"imdbId":"tt0000002","tmdbId":null}}}}
     ]}}}"#;
 
     #[test]
-    fn parses_ranks_and_carries_imdb_rating_and_year() {
+    fn parses_ranks_and_carries_year() {
         let items = parse_popular(FIXTURE).items;
         assert_eq!(items.len(), 2, "items without a valid tt id are dropped");
         assert_eq!(
@@ -718,7 +699,6 @@ mod tests {
                 moviedb: Some(1397385),
                 title: "Alpha".into(),
                 rank: 0,
-                rating: Some(7.4),
                 year: Some(1999),
                 at: None
             }
@@ -730,7 +710,6 @@ mod tests {
                 moviedb: None,
                 title: "Beta".into(),
                 rank: 1,
-                rating: None,
                 year: None,
                 at: None
             }
