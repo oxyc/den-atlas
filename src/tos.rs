@@ -13,8 +13,9 @@
 use axum::body::{to_bytes, Body};
 use axum::http::{header, StatusCode};
 use axum::response::Response;
-use serde_json::Value;
+use serde::de::{DeserializeSeed, MapAccess, SeqAccess, Visitor};
 use std::collections::BTreeSet;
+use std::fmt;
 
 const MAX_DYNAMIC_JSON: usize = 2 * 1024 * 1024;
 const PROHIBITED: &[&str] = &[
@@ -33,13 +34,32 @@ const PROHIBITED: &[&str] = &[
     "review",
 ];
 
+/// Whether a key reads as a prose field once its case and every character but ASCII letters and digits are
+/// dropped (`plot_summary`, `Over-view`). The longest prohibited name is 11 bytes, so a longer key cannot match
+/// and the comparison needs no allocation.
+fn is_prohibited(key: &str) -> bool {
+    let mut name = [0u8; 12];
+    let mut len = 0;
+    for byte in key.bytes().filter(u8::is_ascii_alphanumeric) {
+        if len == name.len() {
+            return false;
+        }
+        name[len] = byte.to_ascii_lowercase();
+        len += 1;
+    }
+    PROHIBITED.iter().any(|prohibited| prohibited.as_bytes() == &name[..len])
+}
+
+/// The guard as it was first written, over a parsed document: the reference `prohibited_keys` is held to.
+#[cfg(test)]
 fn normalized(key: &str) -> String {
     key.chars().filter(char::is_ascii_alphanumeric).flat_map(char::to_lowercase).collect()
 }
 
-fn walk(value: &Value, found: &mut BTreeSet<String>) {
+#[cfg(test)]
+fn walk(value: &serde_json::Value, found: &mut BTreeSet<String>) {
     match value {
-        Value::Object(object) => {
+        serde_json::Value::Object(object) => {
             for (key, child) in object {
                 if PROHIBITED.contains(&normalized(key).as_str()) {
                     found.insert(key.clone());
@@ -47,15 +67,108 @@ fn walk(value: &Value, found: &mut BTreeSet<String>) {
                 walk(child, found);
             }
         }
-        Value::Array(array) => array.iter().for_each(|child| walk(child, found)),
+        serde_json::Value::Array(array) => array.iter().for_each(|child| walk(child, found)),
         _ => {}
     }
 }
 
-pub fn prohibited(value: &Value) -> Vec<String> {
+#[cfg(test)]
+pub fn prohibited(value: &serde_json::Value) -> Vec<String> {
     let mut found = BTreeSet::new();
     walk(value, &mut found);
     found.into_iter().collect()
+}
+
+/// An object key, kept only when it is prohibited.
+struct Key;
+
+impl<'de> DeserializeSeed<'de> for Key {
+    type Value = Option<String>;
+
+    fn deserialize<D: serde::Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_str(self)
+    }
+}
+
+impl Visitor<'_> for Key {
+    type Value = Option<String>;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+        formatter.write_str("an object key")
+    }
+
+    fn visit_str<E: serde::de::Error>(self, key: &str) -> Result<Self::Value, E> {
+        Ok(is_prohibited(key).then(|| key.to_owned()))
+    }
+}
+
+/// Reads one JSON value, parsing it as `serde_json::Value` would (the same grammar, number range and nesting
+/// limit) but building nothing: the prohibited keys at any depth go into the set.
+struct Scan<'a>(&'a mut BTreeSet<String>);
+
+impl<'de> DeserializeSeed<'de> for Scan<'_> {
+    type Value = ();
+
+    fn deserialize<D: serde::Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for Scan<'_> {
+    type Value = ();
+
+    fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+        formatter.write_str("any valid JSON value")
+    }
+
+    fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_unit<E: serde::de::Error>(self) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+        while seq.next_element_seed(Scan(&mut *self.0))?.is_some() {}
+        Ok(())
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+        while let Some(key) = map.next_key_seed(Key)? {
+            if let Some(key) = key {
+                self.0.insert(key);
+            }
+            map.next_value_seed(Scan(&mut *self.0))?;
+        }
+        Ok(())
+    }
+}
+
+/// The prohibited keys of a JSON document, at any depth, sorted. An error is what `serde_json::from_slice`
+/// would say about the same bytes: the document is read once, as a whole, and not kept.
+fn prohibited_keys(bytes: &[u8]) -> Result<Vec<String>, serde_json::Error> {
+    let mut found = BTreeSet::new();
+    let mut reader = serde_json::Deserializer::from_slice(bytes);
+    Scan(&mut found).deserialize(&mut reader)?;
+    reader.end()?;
+    Ok(found.into_iter().collect())
 }
 
 /// The routes whose bodies are exempt, by exact path (the install config segment already removed). Both carry
@@ -108,14 +221,13 @@ pub async fn guard_response(response: Response, exempt: bool) -> Response {
     if bytes.is_empty() {
         return Response::from_parts(parts, Body::empty());
     }
-    let value: Value = match serde_json::from_slice(&bytes) {
-        Ok(value) => value,
+    let keys = match prohibited_keys(&bytes) {
+        Ok(keys) => keys,
         Err(error) => {
             eprintln!("serving guard refused invalid JSON: {error}");
             return refused("response was not valid JSON");
         }
     };
-    let keys = prohibited(&value);
     if !keys.is_empty() {
         eprintln!("serving guard refused prohibited prose field(s): {}", keys.join(", "));
         return refused("response contained prohibited prose fields");
@@ -201,6 +313,183 @@ mod tests {
             StatusCode::OK
         );
         assert_eq!(guarded(Some("text/plain"), StatusCode::OK, "den_up 1").await, StatusCode::OK);
+    }
+
+    /// What the guard said before it scanned bytes: parse the whole body into a `Value`, then walk it.
+    fn reference(bytes: &[u8]) -> Option<Vec<String>> {
+        serde_json::from_slice::<serde_json::Value>(bytes).ok().map(|value| prohibited(&value))
+    }
+
+    fn scanned(bytes: &[u8]) -> Option<Vec<String>> {
+        prohibited_keys(bytes).ok()
+    }
+
+    /// Every JSON file the repository carries: TMDB-shaped ones (TVmaze's `summary`) hold prohibited keys.
+    fn fixtures() -> Vec<(&'static str, &'static str)> {
+        macro_rules! fixture {
+            ($path:literal) => {
+                ($path, include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/", $path)))
+            };
+        }
+        vec![
+            fixture!("tests/fixtures/facets-canonical.json"),
+            fixture!("tests/fixtures/tvmaze/169.json"),
+            fixture!("tests/fixtures/tvmaze/55350.json"),
+            fixture!("tests/fixtures/tvmaze/78665.json"),
+            fixture!("fixtures/billboard/animation.json"),
+            fixture!("fixtures/billboard/comedy.json"),
+            fixture!("fixtures/billboard/crime.json"),
+            fixture!("fixtures/billboard/horror.json"),
+            fixture!("fixtures/billboard/scifi.json"),
+            fixture!("judged/billboard.json"),
+            fixture!("judged/franchise.json"),
+            fixture!("judged/queries.json"),
+            fixture!("judged/rail-cross.json"),
+            fixture!("judged/rail.json"),
+            fixture!("src/similar-golden.json"),
+        ]
+    }
+
+    #[test]
+    fn scanning_bytes_gives_the_verdict_parsing_a_value_gave_on_every_fixture() {
+        for (path, text) in fixtures() {
+            assert_eq!(scanned(text.as_bytes()), reference(text.as_bytes()), "{path}");
+            assert!(scanned(text.as_bytes()).is_some(), "{path} is valid JSON");
+            // The same document with a prose key above it and beside it: refused, naming those keys.
+            for wrapped in [format!(r#"{{"Over-view":{text}}}"#), format!(r#"[{text},{{"plot_summary":1}}]"#)]
+            {
+                let keys = scanned(wrapped.as_bytes()).expect("still valid JSON");
+                assert_eq!(Some(keys.clone()), reference(wrapped.as_bytes()), "{path}");
+                assert!(!keys.is_empty(), "{path} wrapped under a prose key passed");
+            }
+            // A document cut short, at stepped offsets, is invalid under both, and a whole one never is.
+            let bytes = text.as_bytes();
+            for end in (0..bytes.len()).step_by(bytes.len() / 64 + 1) {
+                assert_eq!(scanned(&bytes[..end]), reference(&bytes[..end]), "{path} cut at {end}");
+            }
+        }
+    }
+
+    /// Spellings of keys the normalisation must read alike, and bodies serde_json refuses or reads oddly.
+    #[test]
+    fn scanning_bytes_gives_the_verdict_parsing_a_value_gave_on_edge_documents() {
+        let deep = |depth: usize| format!("{}{}", "[".repeat(depth), "]".repeat(depth));
+        let deep_key = format!("{}{{\"overview\":1}}{}", "[".repeat(100), "]".repeat(100));
+        let documents = vec![
+            r#"{"overview":"x"}"#.to_owned(),
+            r#"{"Over-View":"x"}"#.to_owned(),
+            r#"{"plot_summary":"x"}"#.to_owned(),
+            r#"{"PLOTSUMMARY":"x"}"#.to_owned(),
+            r#"{"overview":"x"}"#.to_owned(),
+            r#"{"overéview":"x"}"#.to_owned(),
+            r#"{"ovérview":"x"}"#.to_owned(),
+            r#"{"overviews":"x","plots":"y","a":{"b":[{"Tagline":1}]}}"#.to_owned(),
+            r#"{"plotsummaryx":1,"overview1":1,"o verview":1}"#.to_owned(),
+            r#"{"abcdefghijklmnopqrstuvwxyz":1,"abcdefghijkl":1}"#.to_owned(),
+            r#"{"title":"Overview","label":"Plot"}"#.to_owned(),
+            r#"[{"a":1},{"review":[]}]"#.to_owned(),
+            r#"  {"summary" : null }  "#.to_owned(),
+            r#""overview""#.to_owned(),
+            "42".to_owned(),
+            "null".to_owned(),
+            "[]".to_owned(),
+            "{}".to_owned(),
+            "1e999".to_owned(),
+            r#"{"a":1e999}"#.to_owned(),
+            r#"{"a":-1e999}"#.to_owned(),
+            r#"[18446744073709551616,-9223372036854775809,1.5e300]"#.to_owned(),
+            r#"{"a":1}{"overview":1}"#.to_owned(),
+            r#"{"a":1} x"#.to_owned(),
+            r#"{"a":1,}"#.to_owned(),
+            r#"{"a" 1}"#.to_owned(),
+            r#"{1:2}"#.to_owned(),
+            r#"{"a":"\ud800"}"#.to_owned(),
+            r#"{"\ud800":1}"#.to_owned(),
+            "{\"a\":\"line\nbreak\"}".to_owned(),
+            r#"{"a":tru}"#.to_owned(),
+            r#"{"overview""#.to_owned(),
+            String::new(),
+            " ".to_owned(),
+            deep(127),
+            deep(128),
+            deep(129),
+            deep(1000),
+            deep_key,
+        ];
+        for document in &documents {
+            assert_eq!(scanned(document.as_bytes()), reference(document.as_bytes()), "{document:.80}");
+        }
+        assert_eq!(scanned(&[b'{', 0xff, b'}']), reference(&[b'{', 0xff, b'}']), "invalid UTF-8");
+        assert_eq!(scanned(br#"{"a":"\xff"}"#), reference(br#"{"a":"\xff"}"#));
+    }
+
+    /// Documents built from random trees under tricky key spellings, compact and indented, are read as the
+    /// parsed value is. Keys are unique within an object by construction.
+    #[test]
+    fn scanning_bytes_gives_the_verdict_parsing_a_value_gave_on_generated_documents() {
+        const KEYS: &[&str] = &[
+            "overview",
+            "Overview",
+            "OVERVIEW",
+            "plot",
+            "plot_summary",
+            "Plot-Summary",
+            "plotSummary",
+            "summary",
+            "tagline",
+            "title",
+            "plots",
+            "id",
+            "a",
+            "ob\u{e9}rview",
+            "over\u{e9}view",
+            "over\\view",
+            "re view",
+            "x\"y",
+        ];
+        struct Lcg(u64);
+        impl Lcg {
+            fn next(&mut self, bound: usize) -> usize {
+                self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                ((self.0 >> 33) as usize) % bound
+            }
+        }
+        fn tree(rng: &mut Lcg, depth: usize) -> serde_json::Value {
+            match if depth == 0 { rng.next(4) } else { rng.next(7) } {
+                0 => serde_json::Value::Null,
+                1 => serde_json::json!(rng.next(1000) as f64 / 8.0),
+                2 => serde_json::json!(rng.next(2) == 0),
+                3 => serde_json::json!(KEYS[rng.next(KEYS.len())]),
+                4 | 5 => {
+                    let mut object = serde_json::Map::new();
+                    for _ in 0..rng.next(5) {
+                        object.insert(KEYS[rng.next(KEYS.len())].to_owned(), tree(rng, depth - 1));
+                    }
+                    serde_json::Value::Object(object)
+                }
+                _ => serde_json::Value::Array((0..rng.next(4)).map(|_| tree(rng, depth - 1)).collect()),
+            }
+        }
+        let mut rng = Lcg(7);
+        let mut refused = 0;
+        for _ in 0..2000 {
+            let value = tree(&mut rng, 5);
+            for text in [value.to_string(), serde_json::to_string_pretty(&value).unwrap()] {
+                let expected = reference(text.as_bytes());
+                assert_eq!(scanned(text.as_bytes()), expected, "{text}");
+                refused += usize::from(expected.is_some_and(|keys| !keys.is_empty()));
+            }
+        }
+        assert!(refused > 500, "the generator reaches prohibited keys often enough to mean something");
+    }
+
+    /// The one place the two differ, and the safe side of it: a key repeated in an object keeps only its last
+    /// value in a parsed document, so prose under the first copy used to go unseen.
+    #[test]
+    fn a_repeated_key_is_scanned_in_every_copy() {
+        let body = br#"{"a":{"overview":"x"},"a":1}"#;
+        assert_eq!(reference(body), Some(vec![]));
+        assert_eq!(scanned(body), Some(vec!["overview".to_owned()]));
     }
 
     /// `Range: bytes=…` on a JSON route slices the body before the guard sees it. The slice of a refused
