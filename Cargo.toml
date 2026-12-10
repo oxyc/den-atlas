@@ -26,8 +26,8 @@ quick-xml = { version = "0.42", features = ["serialize"] }
 base64 = "0.23"
 sha2 = "0.11"
 httpdate = "1"
-# JustWatch catalog source (docs/CATALOG-justwatch.md): a GraphQL POST client (rustls, no OpenSSL) +
-# async-trait so the source is injectable/mockable. Isolated to the catalog resource.
+# Catalog row sources (docs/CATALOG.md): an HTTP client (rustls, no OpenSSL) + async-trait so each source is
+# injectable/mockable. Isolated to the catalog resource.
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "gzip"] }
 async-trait = "0.1"
 # Fuzzy title search (TITLE_SEARCH): the portable index crate, and a pure-Rust gunzip for TMDB's exports.

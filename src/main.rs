@@ -44,6 +44,7 @@ mod stremio;
 mod studios;
 mod titles;
 mod tmdb;
+mod tmdbrows;
 mod tos;
 mod tvmaze;
 mod util;
@@ -74,7 +75,7 @@ pub struct AppState {
     /// `None` when the dataset couldn't be loaded (old/missing meta) — the addon still serves manifest +
     /// catalog and returns 503 on the dataset routes.
     pub dataset: Option<dataset::Dataset>,
-    /// JustWatch "most popular" catalog rows (public, isolated from the dataset resource).
+    /// The streaming-service catalog rows (public, isolated from the dataset resource).
     pub catalog: catalog::CatalogState,
     /// The operator-default country (env `JW_COUNTRY`) — used when an `auto` install forwards no
     /// `country` extra. A fixed-country install ignores it.
@@ -190,9 +191,23 @@ impl AppState {
     /// Same, but with the catalog's upstream replaced. Needed because a server-side request deadline
     /// lives in `handle`, so only a test that goes through `handle` with a slow upstream can see it —
     /// a catalog-level burst test cannot, which is how a 20s deadline shipped with zero coverage.
+    /// JustWatch is asked for the New rows only, so they are turned on here.
     pub fn for_test_with_source(source: std::sync::Arc<dyn justwatch::TrendingSource>) -> Self {
         AppState {
-            catalog: catalog::CatalogState::new(source, std::time::Duration::from_secs(3600)),
+            catalog: catalog::CatalogState::new(source, std::time::Duration::from_secs(3600))
+                .with_justwatch_new_rows(true),
+            ..AppState::for_test(None)
+        }
+    }
+
+    /// Same, but with TMDB's lists behind the rows replaced and JustWatch offline.
+    pub fn for_test_with_rows(rows: std::sync::Arc<dyn tmdbrows::RowSource>) -> Self {
+        AppState {
+            catalog: catalog::CatalogState::new(
+                std::sync::Arc::new(OfflineSource),
+                std::time::Duration::from_secs(3600),
+            )
+            .with_tmdb(rows),
             ..AppState::for_test(None)
         }
     }
@@ -474,6 +489,20 @@ async fn main() {
     }
     let motn = Arc::new(motn::Motn::new(env_opt("MOTN_KEY"), cache_dir.as_deref().map(std::path::Path::new)));
     catalog = catalog.with_motn(Arc::clone(&motn));
+    // The service rows follow Movie of the Night's lists with TMDB's (`tmdbrows.rs`), asked of den-edge's proxy.
+    if let Some(proxy) = env_opt("TMDB_PROXY") {
+        match tmdbrows::Proxy::new(&proxy) {
+            Ok(source) => catalog = catalog.with_tmdb(Arc::new(source)),
+            Err(e) => eprintln!("catalog rows: TMDB disabled (reqwest build failed: {e})"),
+        }
+    }
+    // JustWatch follows the additions in "New on <service>" only when the operator turns it on; nothing else asks it.
+    catalog = catalog.with_justwatch_new_rows(
+        std::env::var("JUSTWATCH_NEW_ROWS").is_ok_and(|v| !v.is_empty() && v != "0"),
+    );
+    if let Some(ds) = dataset.as_ref() {
+        catalog = catalog.with_store(Arc::clone(&ds.mapped));
+    }
     // A catalog row names TMDB's poster path beside JustWatch's metahub URL for every title the dataset
     // knows, so a client draws first-party art where there is any and keeps metahub for the rest. Read once
     // here rather than through the query indexes, which load after atlas listens (see `CatalogState::posters`).
@@ -636,8 +665,8 @@ async fn main() {
     if state.tvmaze.enabled() {
         tokio::spawn(tvmaze::Tvmaze::refresh_forever(Arc::clone(&state.tvmaze)));
     }
-    // JustWatch rows anyone asked for in the last day are refreshed before they expire, so no request waits on
-    // JustWatch for one: rows and billboards read what is kept.
+    // Service rows anyone asked for in the last day are refreshed before they expire, so no request waits on an
+    // upstream for one: rows and billboards read what is kept.
     tokio::spawn({
         let state = Arc::clone(&state);
         async move {
@@ -675,8 +704,8 @@ async fn main() {
     };
     eprintln!(
         "den-atlas {} listening on :{port} — metrics={} log_requests={} log_identity={} {dataset} country={} \
-         providers={} catalog_ttl={}s catalog_cache={} embed={} title_search={} index_queries={} tmdb={} \
-         motn={} tvmaze={} maturity_providers={} playground={} admission={}",
+         providers={} catalog_ttl={}s catalog_cache={} catalog_tmdb={} justwatch_new_rows={} embed={} \
+         title_search={} index_queries={} tmdb={} motn={} tvmaze={} maturity_providers={} playground={} admission={}",
         release_version(),
         on(state.metrics_token.is_some()),
         on(state.log_requests),
@@ -685,6 +714,8 @@ async fn main() {
         providers.join(","),
         ttl.as_secs(),
         cache_dir.as_deref().unwrap_or("memory"),
+        on(state.catalog.asks_tmdb()),
+        on(state.catalog.asks_justwatch()),
         on(state.embed.as_ref().is_some_and(EmbedProxy::available)),
         on(state.titles.is_some()),
         on(state.index.is_some()),

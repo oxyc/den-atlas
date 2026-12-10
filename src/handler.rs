@@ -390,7 +390,8 @@ async fn route(State(state): State<Arc<AppState>>, req: Request) -> Response {
                 state.motn.enabled(),
                 state.tvmaze.enabled(),
                 state.index.is_some(),
-                state.tmdb_proxy,
+                state.tmdb_proxy || state.catalog.asks_tmdb(),
+                state.catalog.asks_justwatch(),
             ),
             "public, max-age=3600, stale-while-revalidate=600, stale-if-error=86400",
             None,
@@ -882,7 +883,7 @@ pub(crate) fn loses_a_feature(reason: &str) -> bool {
 
 /// What `/health` reports: `None` when healthy, else the reason slug and a one-sentence detail.
 /// Dataset-unavailable outranks a stale catalog (no dataset is the more severe condition): no dataset ⇒
-/// `dataset_unavailable`; else a failed last JustWatch refresh ⇒ `stale_catalog`; then a suspected schema break;
+/// `dataset_unavailable`; else a failed last catalog refresh ⇒ `stale_catalog`; then a suspected schema break;
 /// then a declared facts file the last index load couldn't read ⇒ `facts_unusable`. One function feeds both the
 /// body and the state-change log line, so the two cannot disagree.
 #[allow(clippy::too_many_arguments)]
@@ -899,7 +900,10 @@ pub(crate) fn health_state(
     if !dataset_loaded {
         Some(("dataset_unavailable", "dataset failed to load; refresh with scripts/fetch-dataset.sh"))
     } else if !catalog_fresh {
-        Some(("stale_catalog", "last JustWatch refresh failed; serving stale catalog"))
+        Some((
+            "stale_catalog",
+            "last catalog row refresh (TMDB or JustWatch New rows) failed; serving stale rows",
+        ))
     } else if schema_suspect {
         // Ranks below the two above: those mean rows are missing, this means rows are SHORT. It has
         // to be here at all because a partial break is otherwise invisible — a chart that comes back
@@ -907,7 +911,7 @@ pub(crate) fn health_state(
         // complete for the full TTL, and serves with an hour of max-age.
         Some((
             "catalog_schema_suspect",
-            "a JustWatch chart returned far fewer usable titles than it carried; rows may be short",
+            "a JustWatch New row returned far fewer usable titles than it carried; rows may be short",
         ))
     } else if store_unusable {
         // The store is what More Like This ranks on. Without it the rail silently falls back to the
@@ -1047,7 +1051,7 @@ fn note_health(state: &AppState) {
 }
 
 /// `GET /catalog/{type}/{id}[/{extra}].json`. The optional extra may carry `country=XX` — the region
-/// the Den app forwards for an `auto` install. Public, tokenless; a JustWatch failure degrades to empty
+/// the Den app forwards for an `auto` install. Public, tokenless; an upstream failure degrades to empty
 /// rows, never a 5xx, and never touches the dataset.
 async fn handle_catalog(
     method: &Method,
@@ -1081,23 +1085,23 @@ async fn handle_catalog(
     // Stremio pages with `skip`. Anything unparseable is the first page rather than an error: a row is
     // worth serving whole to a client that asked for it oddly.
     let skip = extra_value(extra, "skip").and_then(|s| s.parse::<usize>().ok()).unwrap_or(0);
-    let answer = state.catalog.metas_json(id, type_, &country, &config.providers).await;
+    let answer = state.catalog.metas_page(id, type_, &country, &config.providers, skip).await;
     // A refresh is what moves the catalog's health, so a change is noticed here as it happens.
     note_health(state);
     match answer {
         Some(r) => {
             // Fresh/stale-good rows cache for an hour, and for a day after that a browser shows the row it has
             // while it asks again — a chart a day old is still the chart; an outage-empty/stale fallback caches
-            // briefly so a CDN doesn't pin a broken row past JustWatch's recovery.
+            // briefly so a CDN doesn't pin a broken row past the upstream's recovery.
             let cc = if r.fresh {
                 "public, max-age=3600, stale-while-revalidate=86400, stale-if-error=86400"
             } else {
                 "public, max-age=60"
             };
-            // The phase that produced the row: a JustWatch refresh (timed), or the cache hit that
+            // The phase that produced the row: an upstream refresh (timed), or the cache hit that
             // avoided one — and, when the refresh failed, that the body is the last-good copy.
             let mut timing = match r.upstream {
-                Some(d) => format!("justwatch;dur={}", ms(d)),
+                Some(d) => format!("upstream;dur={}", ms(d)),
                 None => "cache;desc=hit".to_owned(),
             };
             if r.stale {
@@ -3919,6 +3923,9 @@ mod tests {
                 _: &str,
                 _: &str,
             ) -> Result<Vec<TrendingItem>, ()> {
+                Ok(Vec::new())
+            }
+            async fn new_titles(&self, _: &str, _: ObjectType, _: &str) -> Result<Vec<TrendingItem>, ()> {
                 let item = |imdb: &str, moviedb: Option<i64>, rank: usize| TrendingItem {
                     imdb: imdb.to_owned(),
                     moviedb,
@@ -3926,6 +3933,7 @@ mod tests {
                     rank,
                     year: None,
                     at: None,
+                    poster: None,
                 };
                 Ok(vec![
                     item("tt0000001", Some(1), 0),
@@ -3933,9 +3941,6 @@ mod tests {
                     item("tt0000003", None, 2),
                     item("tt0000009", Some(9), 3),
                 ])
-            }
-            async fn new_titles(&self, _: &str, _: ObjectType, _: &str) -> Result<Vec<TrendingItem>, ()> {
-                Ok(Vec::new())
             }
             async fn packages(&self, _: &str) -> Result<Vec<(i64, String)>, ()> {
                 Ok(vec![(8, "nfx".to_owned())])
@@ -3950,21 +3955,21 @@ mod tests {
                 .map(|m| m["id"].as_str().unwrap().to_owned())
                 .collect()
         };
-        let all = ids(body_of(get(&state, "/catalog/movie/jw-nfx.json").await).await);
+        let row = "/catalog/movie/jw-nfx-new";
+        let all = ids(body_of(get(&state, &format!("{row}.json")).await).await);
         assert_eq!(all, ["tt0000001", "tt0000002", "tt0000003", "tt0000009"]);
-        let drama = ids(body_of(get(&state, "/catalog/movie/jw-nfx/genre=Drama.json").await).await);
+        let drama = ids(body_of(get(&state, &format!("{row}/genre=Drama.json")).await).await);
         assert_eq!(drama, ["tt0000001"]);
         // Crime is the facts' genre, not the labels'.
-        let crime = ids(body_of(get(&state, "/catalog/movie/jw-nfx/genre=Crime.json").await).await);
+        let crime = ids(body_of(get(&state, &format!("{row}/genre=Crime.json")).await).await);
         assert_eq!(crime, ["tt0000001"]);
-        let comedy = ids(body_of(get(&state, "/catalog/movie/jw-nfx/genre=Comedy&skip=0.json").await).await);
+        let comedy = ids(body_of(get(&state, &format!("{row}/genre=Comedy&skip=0.json")).await).await);
         assert_eq!(comedy, ["tt0000002"]);
-        let paged = ids(body_of(get(&state, "/catalog/movie/jw-nfx/genre=Comedy&skip=1.json").await).await);
+        let paged = ids(body_of(get(&state, &format!("{row}/genre=Comedy&skip=1.json")).await).await);
         assert!(paged.is_empty(), "the page is cut after the genre: {paged:?}");
-        let spaced =
-            ids(body_of(get(&state, "/catalog/movie/jw-nfx/genre=Science%20Fiction.json").await).await);
+        let spaced = ids(body_of(get(&state, &format!("{row}/genre=Science%20Fiction.json")).await).await);
         assert!(spaced.is_empty());
-        let unknown = ids(body_of(get(&state, "/catalog/movie/jw-nfx/genre=Nope.json").await).await);
+        let unknown = ids(body_of(get(&state, &format!("{row}/genre=Nope.json")).await).await);
         assert!(unknown.is_empty());
     }
 
@@ -4045,8 +4050,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("den-atlas-admission-recommend-{}", std::process::id()));
         let dataset = crate::queries::write_fixture(&dir);
         let index = Arc::new(crate::queries::IndexQueries::new(&dataset));
-        let mut state =
-            AppState::for_test_with_source(Arc::new(SlowSource { dwell: std::time::Duration::from_secs(1) }));
+        let mut state = AppState::for_test_with_rows(slow_rows(std::time::Duration::from_secs(1)));
         state.dataset = Some(dataset);
         state.index = Some(index);
         state.admission = crate::admission::Admission::new(1, 0, 1, 0, std::time::Duration::from_secs(1));
@@ -6162,60 +6166,26 @@ mod tests {
         assert_eq!(slides(&unknown), vec![("series".to_owned(), 4)], "{unknown}");
     }
 
-    /// A channel asks JustWatch for its own service in its own country only — Trending Everywhere included, so
-    /// another service's trending title never reaches it — and a service this install doesn't carry asks nothing.
+    /// A channel asks TMDB for its own service in its own country only — Trending Everywhere included, so another
+    /// service's trending title never reaches it — and a service this install doesn't carry asks nothing.
     #[tokio::test]
     async fn recommend_lists_for_a_channel_read_its_service_alone() {
-        use crate::justwatch::{ObjectType, TrendingItem};
-        /// Carries Netflix and Disney+, every row of a service naming one title of its own (TMDB id = its package id),
-        /// and notes each row asked for as (service, country, sort).
-        #[derive(Default)]
-        struct Services {
-            asked: std::sync::Mutex<Vec<(String, String, String)>>,
-        }
-        impl Services {
-            fn row(&self, provider: &str, country: &str, sort: &str) -> Vec<TrendingItem> {
-                crate::util::lock(&self.asked).push((
-                    provider.to_owned(),
-                    country.to_owned(),
-                    sort.to_owned(),
-                ));
-                let id = if provider == "nfx" { 8 } else { 337 };
-                vec![TrendingItem {
-                    imdb: format!("tt{id}"),
-                    moviedb: Some(id),
-                    title: provider.to_owned(),
-                    rank: 0,
-                    year: None,
-                    at: None,
-                }]
-            }
-        }
-        #[async_trait::async_trait]
-        impl crate::justwatch::TrendingSource for Services {
-            async fn popular(
-                &self,
-                provider: &str,
-                _: ObjectType,
-                country: &str,
-                sort: &str,
-            ) -> Result<Vec<TrendingItem>, ()> {
-                Ok(self.row(provider, country, sort))
-            }
-            async fn new_titles(
-                &self,
-                provider: &str,
-                _: ObjectType,
-                country: &str,
-            ) -> Result<Vec<TrendingItem>, ()> {
-                Ok(self.row(provider, country, "NEW"))
-            }
-            async fn packages(&self, _: &str) -> Result<Vec<(i64, String)>, ()> {
-                Ok(vec![(8, "nfx".to_owned()), (337, "dnp".to_owned())])
-            }
+        use crate::tmdbrows::fake::{listed, Fake};
+        /// Carries Netflix and Disney+, every list of a service naming one title of its own (TMDB id = its provider
+        /// id); both trend, Netflix's title streaming on Netflix in the US and Finland, Disney+'s in the US only.
+        fn services() -> Arc<Fake> {
+            let offers = |at: &[&str], id: i64| at.iter().map(|c| ((*c).to_owned(), vec![id])).collect();
+            Arc::new(Fake {
+                by_service: true,
+                trending: vec![vec![listed(8, "Netflix's"), listed(337, "Disney's")]],
+                offers: [(8, offers(&["US", "FI"], 8)), (337, offers(&["US"], 337))].into(),
+                ..Fake::default()
+            })
         }
         let read = |body: &str| serde_json::from_str::<crate::recommend::Request>(body).unwrap();
-        let config = Config::default_config();
+        let carried =
+            ["nfx", "dnp"].iter().filter_map(|code| crate::catalog::provider_by_code(code)).collect();
+        let config = Config { providers: carried, ..Config::default_config() };
         let keys = |lists: &crate::recommend::Lists| -> Vec<u32> {
             let all = lists.arrivals.iter().chain(&lists.popular).chain(&lists.charts).flatten();
             let mut ids: Vec<u32> = all.chain(&lists.everywhere).map(|l| l.key.1).collect();
@@ -6224,28 +6194,28 @@ mod tests {
             ids
         };
 
-        let source = Arc::new(Services::default());
-        let state = Arc::new(AppState::for_test_with_source(source.clone()));
+        let source = services();
+        let state = Arc::new(AppState::for_test_with_rows(source.clone()));
         let home = crate::recommend::lists(&state, &config, &read(r#"{"surface":"movies"}"#)).await;
         assert_eq!(keys(&home), vec![8, 337]);
-        assert!(crate::util::lock(&source.asked).contains(&("dnp".into(), "US".into(), "TRENDING".into())));
+        assert!(source.asked().iter().any(|q| q.contains("watch_region=US&with_watch_providers=337&")));
+        assert_eq!(home.everywhere.len(), 2, "both trending titles stream on a selected service in the US");
 
-        let source = Arc::new(Services::default());
-        let state = Arc::new(AppState::for_test_with_source(source.clone()));
+        let source = services();
+        let state = Arc::new(AppState::for_test_with_rows(source.clone()));
         let channel = r#"{"surface":"movies","service":{"id":8,"country":"FI"}}"#;
         let channel = crate::recommend::lists(&state, &config, &read(channel)).await;
         assert_eq!(keys(&channel), vec![8]);
-        assert_eq!(channel.everywhere.len(), 1, "Trending Everywhere is Netflix's own trending chart");
-        let mut asked = crate::util::lock(&source.asked).clone();
-        asked.sort();
-        let fi = |sort: &str| ("nfx".to_owned(), "FI".to_owned(), sort.to_owned());
-        assert_eq!(asked, vec![fi("NEW"), fi("POPULAR"), fi("TRENDING")]);
+        assert_eq!(channel.everywhere.len(), 1, "Trending Everywhere is what trends on Netflix in Finland");
+        let lists: Vec<String> = source.asked().into_iter().filter(|q| q.starts_with("/discover")).collect();
+        assert_eq!(lists.len(), 2, "popular and recent releases: {lists:?}");
+        assert!(lists.iter().all(|q| q.contains("watch_region=FI&with_watch_providers=8&")), "{lists:?}");
 
-        let source = Arc::new(Services::default());
-        let state = Arc::new(AppState::for_test_with_source(source.clone()));
+        let source = services();
+        let state = Arc::new(AppState::for_test_with_rows(source.clone()));
         let unknown = crate::recommend::lists(&state, &config, &read(r#"{"service":{"id":283}}"#)).await;
         assert!(keys(&unknown).is_empty() && unknown.arrivals.is_empty() && unknown.popular.is_empty());
-        assert!(crate::util::lock(&source.asked).is_empty(), "an unknown service asks JustWatch nothing");
+        assert!(source.asked().is_empty(), "an unknown service asks TMDB nothing");
     }
 
     /// Batch labels, taste scores and suggestions, and how a bad POST is refused.
@@ -6645,52 +6615,19 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// An upstream that always answers, but slowly. The catalog's own test fake lives in that
-    /// module; this one exists here because a request deadline can only be seen through `handle`.
-    struct SlowSource {
-        dwell: std::time::Duration,
-    }
-
-    #[async_trait::async_trait]
-    impl crate::justwatch::TrendingSource for SlowSource {
-        async fn popular(
-            &self,
-            _p: &str,
-            _o: crate::justwatch::ObjectType,
-            _c: &str,
-            _s: &str,
-        ) -> Result<Vec<crate::justwatch::TrendingItem>, ()> {
-            tokio::time::sleep(self.dwell).await;
-            Ok(vec![crate::justwatch::TrendingItem {
-                imdb: "tt1".into(),
-                moviedb: Some(42),
-                title: "A".into(),
-                rank: 0,
-                year: None,
-                at: None,
-            }])
-        }
-        async fn new_titles(
-            &self,
-            p: &str,
-            o: crate::justwatch::ObjectType,
-            c: &str,
-        ) -> Result<Vec<crate::justwatch::TrendingItem>, ()> {
-            self.popular(p, o, c, "").await
-        }
-        async fn packages(&self, _c: &str) -> Result<Vec<(i64, String)>, ()> {
-            tokio::time::sleep(self.dwell).await;
-            Ok(vec![(8, "nfx".into()), (119, "prv".into()), (1899, "mxx".into()), (531, "pmp".into())])
-        }
+    /// A TMDB that always answers, but slowly: every service's popular list is one title, `tmdb:42`. The catalog's
+    /// own tests live in that module; this one exists here because a request deadline can only be seen through
+    /// `handle`.
+    fn slow_rows(dwell: std::time::Duration) -> Arc<crate::tmdbrows::fake::Fake> {
+        use crate::tmdbrows::fake::{listed, Fake};
+        Arc::new(Fake { popular: vec![vec![listed(42, "A")]], dwell, ..Fake::default() })
     }
 
     /// Local overload must not become a router-wide limit. Liveness and a genuinely cold catalogue row still
     /// answer while both local classes are full; the row then remains cached under the catalogue's own policy.
     #[tokio::test]
     async fn cheap_and_cold_catalog_routes_ignore_local_admission() {
-        let mut state = AppState::for_test_with_source(Arc::new(SlowSource {
-            dwell: std::time::Duration::from_millis(10),
-        }));
+        let mut state = AppState::for_test_with_rows(slow_rows(std::time::Duration::from_millis(10)));
         state.admission = crate::admission::Admission::new(1, 0, 1, 0, std::time::Duration::from_secs(1));
         let state = Arc::new(state);
         let cpu_gate = state.admission.gate(crate::admission::Class::Cpu);
@@ -6701,91 +6638,52 @@ mod tests {
         assert_eq!(get(&state, "/health").await.status(), StatusCode::OK);
         let cold = get(&state, "/catalog/movie/jw-nfx.json").await;
         assert_eq!(cold.status(), StatusCode::OK);
-        assert!(body_of(cold).await.contains("tt1"));
+        assert!(body_of(cold).await.contains("tmdb:42"));
         let warm = get(&state, "/catalog/movie/jw-nfx.json").await;
         assert_eq!(warm.status(), StatusCode::OK);
         assert!(timing_of(&warm).starts_with("cache;desc=hit"));
-    }
-
-    /// Answers the first chart and fails every one after, so a test reaches the real
-    /// serve-stale-on-error path: a good row cached, then a refresh that fails.
-    struct FlakySource {
-        charts: std::sync::atomic::AtomicUsize,
-    }
-
-    #[async_trait::async_trait]
-    impl crate::justwatch::TrendingSource for FlakySource {
-        async fn popular(
-            &self,
-            _p: &str,
-            _o: crate::justwatch::ObjectType,
-            _c: &str,
-            _s: &str,
-        ) -> Result<Vec<crate::justwatch::TrendingItem>, ()> {
-            if self.charts.fetch_add(1, std::sync::atomic::Ordering::SeqCst) > 0 {
-                return Err(());
-            }
-            Ok(vec![crate::justwatch::TrendingItem {
-                imdb: "tt1".into(),
-                moviedb: Some(42),
-                title: "A".into(),
-                rank: 0,
-                year: None,
-                at: None,
-            }])
-        }
-        async fn new_titles(
-            &self,
-            _p: &str,
-            _o: crate::justwatch::ObjectType,
-            _c: &str,
-        ) -> Result<Vec<crate::justwatch::TrendingItem>, ()> {
-            Err(())
-        }
-        async fn packages(&self, _c: &str) -> Result<Vec<(i64, String)>, ()> {
-            Ok(vec![(8, "nfx".into())])
-        }
     }
 
     fn timing_of(resp: &axum::response::Response) -> String {
         resp.headers().get("server-timing").map(|v| v.to_str().unwrap().to_owned()).unwrap_or_default()
     }
 
-    /// Server-Timing names the phase that produced the row — the JustWatch fetch on a miss, the
+    /// Server-Timing names the phase that produced the row — the upstream fetch on a miss, the
     /// cache on a hit — and the total either way.
     #[tokio::test]
     async fn a_catalog_row_names_its_phases_in_server_timing() {
-        let state = Arc::new(AppState::for_test_with_source(Arc::new(SlowSource {
-            dwell: std::time::Duration::ZERO,
-        })));
+        let state = Arc::new(AppState::for_test_with_rows(slow_rows(std::time::Duration::ZERO)));
         let t = timing_of(&get(&state, "/catalog/movie/jw-nfx.json").await);
-        assert!(t.starts_with("justwatch;dur=") && t.contains(", total;dur="), "{t}");
+        assert!(t.starts_with("upstream;dur=") && t.contains(", total;dur="), "{t}");
         let t = timing_of(&get(&state, "/catalog/movie/jw-nfx.json").await);
         assert!(t.starts_with("cache;desc=hit") && t.contains(", total;dur="), "{t}");
-        assert!(!t.contains("justwatch"), "a cache hit claimed an upstream fetch: {t}");
+        assert!(!t.contains("upstream"), "a cache hit claimed an upstream fetch: {t}");
     }
 
     /// X-Den-Degraded marks the stale answer and only that: a fresh row carries none, and the
     /// last-good copy served after a failed refresh says `stale_catalog`, /health's slug for it.
     #[tokio::test]
     async fn a_stale_catalog_answer_says_so_and_a_fresh_one_does_not() {
+        let rows = slow_rows(std::time::Duration::ZERO);
         let state = Arc::new(AppState {
             // A zero TTL, so the row the first request caches is already due for a refresh.
             catalog: crate::catalog::CatalogState::new(
-                Arc::new(FlakySource { charts: Default::default() }),
+                Arc::new(crate::OfflineSource),
                 std::time::Duration::ZERO,
-            ),
+            )
+            .with_tmdb(rows.clone()),
             ..AppState::for_test(None)
         });
         let fresh = get(&state, "/catalog/movie/jw-nfx.json").await;
         assert_eq!(fresh.status(), 200);
         assert!(fresh.headers().get(DEGRADED).is_none(), "a fresh row was flagged degraded");
 
+        rows.fail.store(true, std::sync::atomic::Ordering::SeqCst);
         let stale = get(&state, "/catalog/movie/jw-nfx.json").await;
         assert_eq!(stale.headers().get(DEGRADED).map(|v| v.to_str().unwrap()), Some("stale_catalog"));
         let t = timing_of(&stale);
-        assert!(t.contains("justwatch;dur=") && t.contains("cache;desc=stale"), "{t}");
-        assert!(body_of(stale).await.contains("tt1"), "the stale answer was not the last-good row");
+        assert!(t.contains("upstream;dur=") && t.contains("cache;desc=stale"), "{t}");
+        assert!(body_of(stale).await.contains("tmdb:42"), "the stale answer was not the last-good row");
     }
 
     /// A source whose charts look like schema breaks, so the /health wiring can be exercised end to
@@ -6868,9 +6766,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_cold_burst_is_served_whole_however_long_the_queue_gets() {
         const KEYS: usize = 600;
-        let state = Arc::new(AppState::for_test_with_source(Arc::new(SlowSource {
-            dwell: std::time::Duration::from_millis(300),
-        })));
+        let state = Arc::new(AppState::for_test_with_rows(slow_rows(std::time::Duration::from_millis(300))));
 
         let mut set = tokio::task::JoinSet::new();
         for i in 0..KEYS {
@@ -6879,9 +6775,9 @@ mod tests {
             // single-flight gate — the shape that made the queue long in the first place.
             let country = format!("{}{}", (b'A' + (i / 26) as u8) as char, (b'A' + (i % 26) as u8) as char);
             set.spawn(async move {
-                let resp = get(&state, &format!("/catalog/movie/jw-trending/country={country}.json")).await;
+                let resp = get(&state, &format!("/catalog/movie/jw-nfx/country={country}.json")).await;
                 let status = resp.status().as_u16();
-                (status, body_of(resp).await.contains("tt1"))
+                (status, body_of(resp).await.contains("tmdb:42"))
             });
         }
 

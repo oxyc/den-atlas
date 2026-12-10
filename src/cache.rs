@@ -1,9 +1,9 @@
-//! Tiny in-process TTL cache for the JustWatch catalog rows (docs/CATALOG-justwatch.md). Holds the
-//! serialized `metas` JSON per catalog key. Serve-stale-on-error: an expired entry is kept until a
-//! successful refresh replaces it, so a JustWatch blip serves the last-good rows instead of going empty.
+//! Tiny in-process TTL cache for the catalog rows (docs/CATALOG.md). Holds the serialized `metas` JSON per
+//! catalog key. Serve-stale-on-error: an expired entry is kept until a successful refresh replaces it, so an
+//! upstream blip serves the last-good rows instead of going empty — for six months at most (`KEEP_AT_MOST`).
 //!
 //! With `CACHE_DIR` the rows are also kept on disk, so a restart — every deploy, the weekly rebuild, a
-//! dataset change — serves the rows it had instead of making the next visitor wait on JustWatch for each.
+//! dataset change — serves the rows it had instead of making the next visitor wait on an upstream for each.
 //! The file is written only when a row is stored, never on a timer.
 
 use crate::util::lock;
@@ -76,6 +76,15 @@ struct WritePause {
 /// and far below the ceiling.
 const DEFAULT_MAX_ENTRIES: usize = 2_000;
 
+/// A row carries TMDB's titles and poster paths, which TMDB allows to be kept six months: past that a row is gone,
+/// not stale, wherever it is read from.
+const KEEP_AT_MOST: Duration = Duration::from_secs(180 * 24 * 3600);
+
+/// Whether an entry stored then may still be served.
+fn keepable(stored: SystemTime) -> bool {
+    stored.elapsed().unwrap_or_default() < KEEP_AT_MOST
+}
+
 /// Stamped with wall-clock time rather than an `Instant`, which means nothing to the next process.
 #[derive(Serialize, Deserialize)]
 struct Entry {
@@ -145,6 +154,7 @@ impl TtlCache {
             }
         };
         let cache = Self::new(ttl);
+        map.retain(|_, e| keepable(e.stored));
         while map.len() > cache.max_entries {
             evict_one(&mut map);
         }
@@ -166,8 +176,8 @@ impl TtlCache {
         match map.get(key) {
             // A clock stepped back reads as just stored: fresh, rather than a row that never expires.
             Some(e) if e.stored.elapsed().unwrap_or_default() < self.ttl => Lookup::Fresh(e.value.clone()),
-            Some(e) => Lookup::Stale(e.value.clone()),
-            None => Lookup::Miss,
+            Some(e) if keepable(e.stored) => Lookup::Stale(e.value.clone()),
+            _ => Lookup::Miss,
         }
     }
 
@@ -761,5 +771,23 @@ mod tests {
             Lookup::Stale(v) => assert_eq!(v, "v"),
             _ => panic!("expected stale (kept for serve-stale-on-error)"),
         }
+    }
+
+    /// A row holds TMDB's titles, which may be kept six months: past that it is never served, not even as the
+    /// last good copy, and a restart does not load it.
+    #[test]
+    fn a_row_older_than_six_months_is_gone() {
+        let c = TtlCache::new(Duration::from_secs(3600));
+        c.put("k", "v".to_owned());
+        lock(&c.map).get_mut("k").unwrap().stored = SystemTime::now() - KEEP_AT_MOST;
+        assert!(matches!(c.get("k"), Lookup::Miss), "a six-month-old row was served");
+
+        let dir = std::env::temp_dir().join(format!("den-atlas-cache-six-months-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let old = |value: &str| Entry { stored: SystemTime::now() - KEEP_AT_MOST, value: value.to_owned() };
+        let kept = HashMap::from([("old".to_owned(), old("v"))]);
+        std::fs::write(dir.join(FILE), serde_json::to_vec(&kept).unwrap()).unwrap();
+        assert_eq!(TtlCache::persisted(Duration::from_secs(3600), &dir).len(), 0, "a restart loaded it");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
