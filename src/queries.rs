@@ -314,6 +314,14 @@ impl Indexes {
         }
     }
 
+    /// `eligible_in` for a request that asks it of many titles under one snapshot: an unrestricted policy admits
+    /// every title without reading anything, a restricted one reads the memoised `admission` bitset instead of
+    /// working each title out. Answers exactly what `eligible_in` does.
+    pub(crate) fn eligibility<'a>(&'a self, snapshot: &'a MaturitySnapshot) -> impl Fn(Key) -> bool + 'a {
+        let bits = snapshot.policy.restricted().then(|| self.admission_in(snapshot));
+        move |key| bits.as_ref().is_none_or(|bits| self.admitted(bits, snapshot, key))
+    }
+
     pub fn eligible(&self, policy: crate::maturity::Policy, key: Key) -> bool {
         let snapshot = self.maturity_snapshot(policy);
         self.eligible_in(&snapshot, key)
@@ -2087,6 +2095,53 @@ mod tests {
             admitted += usize::from(bit);
         }
         assert!(admitted > 0 && admitted < keys.len(), "the policy admits some titles and not others");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `eligibility` answers what `eligible_in` does for every title, under an unrestricted, an age-only and a
+    /// Kid policy: the scans that read it return the very titles they returned asking `eligible_in` per row.
+    #[test]
+    fn eligibility_equals_eligible_in_for_every_title_and_policy() {
+        let dir = std::env::temp_dir().join(format!("den-atlas-eligibility-{}", std::process::id()));
+        let indexes = load_for_tools(&write_fixture_maturity(&dir)).expect("the fixture loads");
+        let view = indexes.store.view();
+        let keys = view.per_row::<u64>("keys").unwrap();
+        let mut titles: Vec<Key> = keys
+            .iter()
+            .map(|&packed| {
+                (
+                    if packed >> 32 == 1 { den_index::MediaType::Tv } else { den_index::MediaType::Movie },
+                    packed as u32,
+                )
+            })
+            .collect();
+        // A title the store does not hold is asked directly, as `eligible_in` asks it.
+        titles.push((den_index::MediaType::Movie, 999_999));
+        let policies = [
+            crate::maturity::Policy::default(),
+            crate::maturity::Policy {
+                maximum_age: Some(12),
+                unknown_ratings: crate::maturity::UnknownRatings::Block,
+                ..crate::maturity::Policy::default()
+            },
+            crate::maturity::Policy {
+                maximum_age: Some(12),
+                unknown_ratings: crate::maturity::UnknownRatings::Block,
+                kid_audience: Some(crate::maturity::KidAudience::ChildOrTeen),
+                ..crate::maturity::Policy::default()
+            },
+        ];
+        for policy in policies {
+            let snapshot = indexes.maturity_snapshot(policy);
+            let eligibility = indexes.eligibility(&snapshot);
+            let admitted = titles.iter().filter(|&&key| eligibility(key)).count();
+            for &key in &titles {
+                assert_eq!(eligibility(key), indexes.eligible_in(&snapshot, key), "{policy:?} {key:?}");
+            }
+            if policy.restricted() {
+                assert!(admitted < titles.len(), "{policy:?} keeps some titles out");
+            }
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -22,11 +22,10 @@ pub(super) async fn search_answer(
     state
         .admission
         .cpu(move || {
+            let eligible = indexes.eligibility(&maturity);
             let (neighbours, stats) = indexes.plot.scan_semantic_vector(
                 &vector,
-                |id, kind| {
-                    media_type.is_none_or(|want| want == kind) && indexes.eligible_in(&maturity, (kind, id))
-                },
+                |id, kind| media_type.is_none_or(|want| want == kind) && eligible((kind, id)),
                 SEMANTIC_K,
             );
             let titles: Vec<serde_json::Value> = neighbours
