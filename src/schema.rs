@@ -18,8 +18,16 @@ fn type_name(media_type: MediaType) -> &'static str {
 }
 
 /// The titles a scoped count is out of: the whole corpus, or the titles of one type.
+///
+/// A type's count scans every facet row, so it is worked out once per load (`Indexes::known`).
 pub fn population(indexes: &Indexes, scope: Option<MediaType>) -> usize {
-    let Some(media_type) = scope else { return indexes.population };
+    match scope {
+        None => indexes.population,
+        Some(_) => known(indexes, "mediaType", scope),
+    }
+}
+
+fn count_population(indexes: &Indexes, media_type: MediaType) -> usize {
     indexes
         .facets
         .as_ref()
@@ -67,7 +75,7 @@ pub fn known(indexes: &Indexes, field: &str, scope: Option<MediaType>) -> usize 
 fn count_known(indexes: &Indexes, field: &str, scope: Option<MediaType>) -> usize {
     let floor = DISPLAY_CONFIDENCE_FLOOR;
     match field {
-        "mediaType" => population(indexes, scope),
+        "mediaType" => scope.map_or(indexes.population, |media_type| count_population(indexes, media_type)),
         "country" | "language" | "year" | "decade" => {
             indexes.facets.as_ref().map_or(0, |facets| facets.coverage_for(field, scope))
         }
