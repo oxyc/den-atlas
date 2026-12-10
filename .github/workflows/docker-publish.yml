@@ -18,7 +18,6 @@ on:
 env:
   IMAGE: ghcr.io/${{ github.repository_owner }}/den-atlas
   EMBED_IMAGE: ghcr.io/${{ github.repository_owner }}/den-atlas-embed
-  INTEGRATED_IMAGE: ghcr.io/${{ github.repository_owner }}/den-atlas-integrated
 
 # One publish at a time, never cancelled: a patch rebuild and a release must not race each other to :latest.
 concurrency:
@@ -79,7 +78,6 @@ jobs:
     outputs:
       digest: ${{ steps.image.outputs.digest }}
       embed_digest: ${{ steps.optional.outputs.embed_digest }}
-      integrated_digest: ${{ steps.optional.outputs.integrated_digest }}
       sha: ${{ steps.commit.outputs.sha }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -158,13 +156,9 @@ jobs:
         run: |
           set -euo pipefail
           embed=$(jq -er '.embed | select(test("^sha256:[0-9a-f]{64}$"))' optional/optional-candidate-digests.json)
-          integrated=$(jq -er '.integrated | select(test("^sha256:[0-9a-f]{64}$"))' optional/optional-candidate-digests.json)
           live_embed=$(docker buildx imagetools inspect "$EMBED_IMAGE:candidate-$SHA" --format '{{json .Manifest}}' | jq -r .digest)
-          live_integrated=$(docker buildx imagetools inspect "$INTEGRATED_IMAGE:candidate-$SHA" --format '{{json .Manifest}}' | jq -r .digest)
           test "$live_embed" = "$embed" || { echo "::error::compatibility candidate no longer matches main CI"; exit 1; }
-          test "$live_integrated" = "$integrated" || { echo "::error::integrated candidate no longer matches main CI"; exit 1; }
           echo "embed_digest=$embed" >> "$GITHUB_OUTPUT"
-          echo "integrated_digest=$integrated" >> "$GITHUB_OUTPUT"
       - name: Prove the manifest version matches the release tag
         env:
           DIGEST: ${{ steps.image.outputs.digest }}
@@ -195,7 +189,6 @@ jobs:
     outputs:
       digest: ${{ steps.build.outputs.digest }}
       embed_digest: ${{ steps.optional.outputs.embed_digest }}
-      integrated_digest: ${{ steps.optional.outputs.integrated_digest }}
       sha: ${{ steps.commit.outputs.sha }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -208,7 +201,7 @@ jobs:
           EXPECTED: ${{ needs.source.outputs.version }}
         run: |
           if [ ! -f VERSION ] || [ ! -f docker-bake.hcl ]; then
-            echo "::error::newest tag predates the current three-image candidate pipeline; cut one release from current main before running a patch rebuild"
+            echo "::error::newest tag predates the current candidate pipeline; cut one release from current main before running a patch rebuild"
             exit 1
           fi
           test "$(cat VERSION)" = "$EXPECTED" || { echo "::error::tag says $EXPECTED but VERSION says $(cat VERSION)"; exit 1; }
@@ -262,7 +255,6 @@ jobs:
             GIT_REVISION=${{ steps.commit.outputs.sha }}
             ATLAS_IMAGE=${{ env.IMAGE }}
             EMBED_IMAGE=${{ env.EMBED_IMAGE }}
-            INTEGRATED_IMAGE=${{ env.INTEGRATED_IMAGE }}
       - name: Record rebuilt optional identities
         id: optional
         env:
@@ -270,9 +262,7 @@ jobs:
         run: |
           set -euo pipefail
           embed=$(jq -er '.compat["containerimage.digest"] | select(test("^sha256:[0-9a-f]{64}$"))' <<<"$METADATA")
-          integrated=$(jq -er '.integrated["containerimage.digest"] | select(test("^sha256:[0-9a-f]{64}$"))' <<<"$METADATA")
           echo "embed_digest=$embed" >> "$GITHUB_OUTPUT"
-          echo "integrated_digest=$integrated" >> "$GITHUB_OUTPUT"
       - name: Prove the rebuilt image
         env:
           DIGEST: ${{ steps.build.outputs.digest }}
@@ -289,10 +279,9 @@ jobs:
           done
           got=$(jq -r .version <<<"$body")
           test "$got" = "$VERSION" || { echo "::error::image /manifest.json version is $got, tag is $VERSION"; exit 1; }
-      - name: Prove rebuilt optional images
+      - name: Prove rebuilt optional image
         env:
           EMBED_DIGEST: ${{ steps.optional.outputs.embed_digest }}
-          INTEGRATED_DIGEST: ${{ steps.optional.outputs.integrated_digest }}
         run: |
           set -euo pipefail
           docker pull "$EMBED_IMAGE@$EMBED_DIGEST" >/dev/null
@@ -305,18 +294,6 @@ jobs:
           done
           jq -e '.status == "ok" and .model == "bge-m3" and .dims == 1024 and
                  .vector_epoch == 1 and .max_tokens == 1024' <<<"$body"
-          docker rm -f "$id" >/dev/null
-          trap - EXIT
-
-          docker pull "$INTEGRATED_IMAGE@$INTEGRATED_DIGEST" >/dev/null
-          id=$(docker run --rm -d -p 127.0.0.1:18082:8080 "$INTEGRATED_IMAGE@$INTEGRATED_DIGEST")
-          trap 'docker rm -f "$id" >/dev/null 2>&1 || true' EXIT
-          body=""
-          for _ in $(seq 1 20); do
-            body=$(curl -fsS http://127.0.0.1:18082/health 2>/dev/null) && break
-            sleep 1
-          done
-          jq -e '.status == "degraded" and .reason == "dataset_unavailable"' <<<"$body"
       # One scan, of fixable HIGH and CRITICAL findings, which the report and the gate below both read.
       - name: Scan image
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
@@ -338,16 +315,6 @@ jobs:
           severity: HIGH,CRITICAL
           ignore-unfixed: true
           exit-code: "0"
-      - name: Scan integrated image
-        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
-        with:
-          image-ref: ${{ env.INTEGRATED_IMAGE }}@${{ steps.optional.outputs.integrated_digest }}
-          version: v0.74.0
-          format: json
-          output: trivy-integrated.json
-          severity: HIGH,CRITICAL
-          ignore-unfixed: true
-          exit-code: "0"
       # Gate: a CRITICAL with a fixed version available fails here, before anything is signed or :latest
       # moves. A patch rebuild gates on OS packages only — the part a rebuild can fix; a vulnerable crate needs
       # a release. A finding that does not apply goes in .trivyignore with a reason.
@@ -356,10 +323,8 @@ jobs:
           set -euo pipefail
           jq '.Results = ((.Results // []) | map(select(.Class == "os-pkgs")))' trivy.json > gate.json
           trivy convert --severity CRITICAL --exit-code 1 --format table gate.json
-          for image in embed integrated; do
-            jq '.Results = ((.Results // []) | map(select(.Class == "os-pkgs")))' "trivy-$image.json" > "gate-$image.json"
-            trivy convert --severity CRITICAL --exit-code 1 --format table "gate-$image.json"
-          done
+          jq '.Results = ((.Results // []) | map(select(.Class == "os-pkgs")))' trivy-embed.json > gate-embed.json
+          trivy convert --severity CRITICAL --exit-code 1 --format table gate-embed.json
       # Report: those findings go to the repository's code scanning. Advisory — it never fails the job.
       - name: Report for code scanning
         continue-on-error: true
@@ -396,18 +361,15 @@ jobs:
         env:
           DIGEST: ${{ needs.candidate.outputs.digest || needs.patch-build.outputs.digest }}
           EMBED_DIGEST: ${{ needs.candidate.outputs.embed_digest || needs.patch-build.outputs.embed_digest }}
-          INTEGRATED_DIGEST: ${{ needs.candidate.outputs.integrated_digest || needs.patch-build.outputs.integrated_digest }}
         run: |
           cosign sign --yes "$IMAGE@$DIGEST"
           cosign sign --yes "$EMBED_IMAGE@$EMBED_DIGEST"
-          cosign sign --yes "$INTEGRATED_IMAGE@$INTEGRATED_DIGEST"
       # :latest is what den-update deploys, so it moves last, to exactly the digest that was scanned and
       # signed. imagetools re-tags a single index as-is; the check proves the digest survived the move.
       - name: Publish release tags and move latest last
         env:
           DIGEST: ${{ needs.candidate.outputs.digest || needs.patch-build.outputs.digest }}
           EMBED_DIGEST: ${{ needs.candidate.outputs.embed_digest || needs.patch-build.outputs.embed_digest }}
-          INTEGRATED_DIGEST: ${{ needs.candidate.outputs.integrated_digest || needs.patch-build.outputs.integrated_digest }}
           SHA: ${{ needs.candidate.outputs.sha || needs.patch-build.outputs.sha }}
           VERSION: ${{ needs.source.outputs.version }}
           PATCH: ${{ needs.source.outputs.patch }}
@@ -420,16 +382,10 @@ jobs:
               --tag "$IMAGE:sha-$short" "$IMAGE@$DIGEST"
             docker buildx imagetools create --tag "$EMBED_IMAGE:$VERSION" --tag "$EMBED_IMAGE:$minor" \
               --tag "$EMBED_IMAGE:$major" --tag "$EMBED_IMAGE:sha-$short" "$EMBED_IMAGE@$EMBED_DIGEST"
-            docker buildx imagetools create --tag "$INTEGRATED_IMAGE:$VERSION" --tag "$INTEGRATED_IMAGE:$minor" \
-              --tag "$INTEGRATED_IMAGE:$major" --tag "$INTEGRATED_IMAGE:sha-$short" \
-              "$INTEGRATED_IMAGE@$INTEGRATED_DIGEST"
           fi
           docker buildx imagetools create --tag "$IMAGE:latest" "$IMAGE@$DIGEST"
           docker buildx imagetools create --tag "$EMBED_IMAGE:latest" "$EMBED_IMAGE@$EMBED_DIGEST"
-          docker buildx imagetools create --tag "$INTEGRATED_IMAGE:latest" "$INTEGRATED_IMAGE@$INTEGRATED_DIGEST"
           moved=$(docker buildx imagetools inspect "$IMAGE:latest" --format '{{json .Manifest}}' | jq -r .digest)
           moved_embed=$(docker buildx imagetools inspect "$EMBED_IMAGE:latest" --format '{{json .Manifest}}' | jq -r .digest)
-          moved_integrated=$(docker buildx imagetools inspect "$INTEGRATED_IMAGE:latest" --format '{{json .Manifest}}' | jq -r .digest)
           test "$moved" = "$DIGEST" || { echo "::error::latest resolved to $moved, not the signed $DIGEST"; exit 1; }
           test "$moved_embed" = "$EMBED_DIGEST" || { echo "::error::compatibility latest does not match its signed digest"; exit 1; }
-          test "$moved_integrated" = "$INTEGRATED_DIGEST" || { echo "::error::integrated latest does not match its signed digest"; exit 1; }

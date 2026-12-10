@@ -296,7 +296,7 @@ async fn rank(
     let (mut library_embeddings, missing) =
         library_embedding_plan(&state.library_embed_memo, &space, dims, requests);
     drop(plan_permit);
-    if state.embed.as_ref().is_some_and(EmbedProxy::available) && !missing.is_empty() {
+    if state.embed.is_some() && !missing.is_empty() {
         let texts: Vec<_> = missing.iter().map(|(_, _, text)| text.clone()).collect();
         match embed_batch_upstream(state, &texts).await {
             Ok(vectors) if vectors.len() == missing.len() => {

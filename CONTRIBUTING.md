@@ -16,7 +16,6 @@ git clone https://github.com/oxyc/den-spec ../den-spec
 scripts/release-test.sh
 scripts/fetch-dataset.test.sh
 DEN_SPEC_DIR=../den-spec cargo test --locked --workspace
-cargo check --locked -p den-atlas --features embedded-model
 cargo clippy --locked --workspace --all-targets -- -D warnings
 cargo fmt --all --check
 ```

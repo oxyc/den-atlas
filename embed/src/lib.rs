@@ -177,10 +177,6 @@ impl Config {
         Self::from_get(&|key| std::env::var(key).ok())
     }
 
-    fn from_prefix(prefix: &str) -> Self {
-        Self::from_get(&|key| std::env::var(format!("{prefix}{key}")).ok())
-    }
-
     fn from_get(get: &impl Fn(&str) -> Option<String>) -> Self {
         // Model files are baked into the optional images (see the workspace Dockerfile). Default to the
         // fixed bake paths; overridable for local dev.
@@ -1048,7 +1044,7 @@ fn spawn_idle_unloader(state: Arc<AppState>, idle: Duration) {
 
 fn init_ort() -> anyhow::Result<&'static ort::environment::Environment> {
     // rc.15 requires an explicit environment, and only permits one per process. Keep it alive
-    // across idle unloads and share it between the compatibility service and integrated callers.
+    // across idle unloads.
     static ENVIRONMENT: std::sync::OnceLock<Result<ort::environment::Environment, ort::Error>> =
         std::sync::OnceLock::new();
     ENVIRONMENT
@@ -1079,52 +1075,6 @@ fn build_state(cfg: Config) -> anyhow::Result<Arc<AppState>> {
         None => *lock(&state.model) = Some(Model::load(&state.cfg)?),
     }
     Ok(state)
-}
-
-/// The canonical embedding service as an in-process HTTP service. Atlas uses this only when its explicit
-/// local-engine switch is enabled; the ordinary standalone binary is built from the same state and router.
-/// Keeping the HTTP boundary here preserves the existing routes, statuses, headers and JSON while deployment
-/// migrates, and gives den-dataset one package to build for corpus vectors too.
-#[derive(Clone)]
-pub struct EmbeddedService {
-    router: Router,
-    state: Arc<AppState>,
-}
-
-/// The fields that define vector compatibility. Runtime/version is deliberately absent: a logging-only release
-/// must not invalidate a corpus, while changing any of these four must.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct EngineIdentity {
-    pub model: &'static str,
-    pub dims: usize,
-    pub vector_epoch: u32,
-    pub max_tokens: usize,
-}
-
-impl EmbeddedService {
-    /// Build from prefixed environment variables (`EMBED_MODEL_DIR`, `EMBED_MAX_TOKENS`, … for `EMBED_`).
-    /// `PORT` is read but irrelevant for an in-process service.
-    pub fn from_env_prefix(prefix: &str) -> anyhow::Result<Self> {
-        Self::from_config(Config::from_prefix(prefix))
-    }
-
-    fn from_config(cfg: Config) -> anyhow::Result<Self> {
-        let state = build_state(cfg)?;
-        Ok(Self { router: router(Arc::clone(&state)), state })
-    }
-
-    pub fn router(&self) -> Router {
-        self.router.clone()
-    }
-
-    pub fn identity(&self) -> EngineIdentity {
-        EngineIdentity {
-            model: MODEL_LABEL,
-            dims: DIMS,
-            vector_epoch: VECTOR_EPOCH,
-            max_tokens: self.state.cfg.max_tokens,
-        }
-    }
 }
 
 #[tokio::main]
@@ -1424,31 +1374,8 @@ mod tests {
         assert_eq!(state.blocking.available_permits(), 1, "completed blocking work did not return capacity");
     }
 
-    /// Atlas embeds this router instead of reimplementing the service. Lazy loading lets the contract be
-    /// exercised without model files; a blank query is intentionally a model-free zero vector.
-    #[tokio::test]
-    async fn reusable_service_uses_the_same_http_router() {
-        use tower::ServiceExt;
-
-        let mut cfg = Config::from_get(&|_| None);
-        cfg.idle_unload = Some(Duration::from_secs(600));
-        let service = EmbeddedService::from_config(cfg).unwrap();
-        let request = axum::http::Request::builder()
-            .method(Method::POST)
-            .uri("/embed")
-            .header(CONTENT_TYPE, "application/json")
-            .body(axum::body::Body::from(r#"{"text":""}"#))
-            .unwrap();
-        let response = service.router().oneshot(request).await.unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
-        let body = body_json(response).await;
-        assert_eq!(body["model"], MODEL_LABEL);
-        assert_eq!(body["dims"], DIMS);
-        assert_eq!(body["vector"].as_array().unwrap().len(), DIMS);
-    }
-
     #[test]
-    fn prefixed_config_uses_the_compatibility_names() {
+    fn configured_model_dir_names_the_model_and_tokenizer_files() {
         let cfg = Config::from_get(&|key| match key {
             "MODEL_DIR" => Some("/test-model".into()),
             "MAX_TOKENS" => Some("777".into()),

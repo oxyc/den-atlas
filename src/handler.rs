@@ -7,7 +7,7 @@ use crate::http::{serve, Servable};
 use crate::manifest::manifest_json;
 use crate::titles;
 use crate::util::{fnv1a, json_response, unavailable_response, RELOAD_WAIT};
-use crate::{AppState, EmbedProxy};
+use crate::AppState;
 use axum::body::Body;
 use axum::extract::{Request, State};
 use axum::http::{header, Method, StatusCode};
@@ -39,8 +39,6 @@ use query::*;
 use recommend::*;
 
 pub(crate) use airing::valid_imdb;
-#[cfg(feature = "embedded-model")]
-pub(crate) use health::note_embed_health;
 pub(crate) use health::{health_state, loses_a_feature, note_catalog_health};
 #[cfg(test)]
 pub(crate) use index::similar_json;
@@ -441,11 +439,7 @@ async fn route(State(state): State<Arc<AppState>>, req: Request) -> Response {
                 serve_json(
                     &method,
                     &headers,
-                    build_descriptor(
-                        ds,
-                        state.embed.as_ref().is_some_and(EmbedProxy::available),
-                        state.index.is_some(),
-                    ),
+                    build_descriptor(ds, state.embed.is_some(), state.index.is_some()),
                     "public, max-age=300, stale-while-revalidate=3600, stale-if-error=86400",
                     None,
                 )

@@ -128,12 +128,9 @@ async fn the_embed_proxy_forwards_the_request_id() {
     });
     let state = Arc::new(AppState {
         embed: Some(crate::EmbedProxy {
-            transport: crate::EmbedTransport::Remote {
-                client: reqwest::Client::new(),
-                base: format!("http://{addr}"),
-            },
+            client: reqwest::Client::new(),
+            base: format!("http://{addr}"),
             inflight: Arc::new(tokio::sync::Semaphore::new(1)),
-            readiness: Arc::new(std::sync::Mutex::new(crate::EmbedReadiness::Ready)),
         }),
         ..AppState::for_test(None)
     });
@@ -930,12 +927,9 @@ async fn a_recommendation_waiting_on_den_embed_holds_no_cpu_slot() {
         let state = Arc::get_mut(&mut state).unwrap();
         state.admission = crate::admission::Admission::new(1, 0, 1, 0, std::time::Duration::from_millis(50));
         state.embed = Some(crate::EmbedProxy {
-            transport: crate::EmbedTransport::Remote {
-                client: reqwest::Client::new(),
-                base: format!("http://{addr}"),
-            },
+            client: reqwest::Client::new(),
+            base: format!("http://{addr}"),
             inflight: Arc::new(tokio::sync::Semaphore::new(4)),
-            readiness: Arc::new(std::sync::Mutex::new(crate::EmbedReadiness::Ready)),
         });
     }
     // Loaded up front, so the index's own warm-up call is not the connection counted below.
@@ -1844,12 +1838,9 @@ async fn fake_embed(vector: &'static str) -> (crate::EmbedProxy, Arc<std::sync::
         }
     });
     let proxy = crate::EmbedProxy {
-        transport: crate::EmbedTransport::Remote {
-            client: reqwest::Client::new(),
-            base: format!("http://{addr}"),
-        },
+        client: reqwest::Client::new(),
+        base: format!("http://{addr}"),
         inflight: Arc::new(tokio::sync::Semaphore::new(4)),
-        readiness: Arc::new(std::sync::Mutex::new(crate::EmbedReadiness::Ready)),
     };
     (proxy, asked)
 }
@@ -1949,12 +1940,9 @@ async fn an_unembedded_search_is_cached_briefly() {
     let index = Arc::new(crate::queries::IndexQueries::new(&ds));
     // Nothing listens on the discard port, so every embed fails at once.
     let down = crate::EmbedProxy {
-        transport: crate::EmbedTransport::Remote {
-            client: reqwest::Client::new(),
-            base: "http://127.0.0.1:9".to_owned(),
-        },
+        client: reqwest::Client::new(),
+        base: "http://127.0.0.1:9".to_owned(),
         inflight: Arc::new(tokio::sync::Semaphore::new(4)),
-        readiness: Arc::new(std::sync::Mutex::new(crate::EmbedReadiness::Ready)),
     };
     let state = Arc::new(AppState { index: Some(index), embed: Some(down), ..AppState::for_test(Some(ds)) });
     for path in ["/index/query.json?q=zzzz", "/index/facets.json?q=korean+heist"] {

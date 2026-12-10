@@ -139,7 +139,7 @@ dataset's embedding model and width, so a repeated search does not call den-embe
 | Route | Returns |
 |---|---|
 | `GET /`, `GET /configure` | landing/configure page: pick region + services, get the install URL |
-| `GET /health` | always `200`: `{"status":"ok"}`, or `{"status":"degraded","reason":…,"detail":…}` with reason `dataset_unavailable`, `embed_unavailable` (the configured local engine failed identity validation or its real inference canary), `stale_catalog` (the last catalog row refresh, from TMDB or JustWatch's New rows, failed), `catalog_schema_suspect` (a JustWatch New row came back mostly empty) or `facts_unusable` (the dataset declares a facts file the last index load couldn't read; `/recommend` and search run without facts) |
+| `GET /health` | always `200`: `{"status":"ok"}`, or `{"status":"degraded","reason":…,"detail":…}` with reason `dataset_unavailable`, `stale_catalog` (the last catalog row refresh, from TMDB or JustWatch's New rows, failed), `catalog_schema_suspect` (a JustWatch New row came back mostly empty) or `facts_unusable` (the dataset declares a facts file the last index load couldn't read; `/recommend` and search run without facts) |
 | `GET /manifest.json` | the `dataset` + `catalog` manifest, plus `meta` when `INDEX_QUERIES` or `TITLE_SEARCH` is on (also under a `/<region>_<codes>/` install prefix). `idPrefixes` names exactly the ids that meta answers: `tt` with `INDEX_QUERIES`, `tmdb:` with either |
 | `GET /dataset.json` | the descriptor — what the dataset IS (`datasetVersion`, `taxonomyVersion`, `embeddingModel`, `dims`, `count`, `quantization`, `signature`, the `embed`/`queries` capability flags). It names no files to download; `503` when the dataset did not load |
 | `GET /catalog/<type>/<id>[/<extra>].json` | a "most popular" row of `{id,type,name,poster}` metas. With `INDEX_QUERIES` on it takes an optional `genre` extra (the labels' genre names, declared as the extra's `options`) and keeps the titles the labels or the Wikidata facts give that genre |
@@ -202,10 +202,8 @@ is stale or a fallback carries `X-Den-Degraded: <reason>` with /health's reason 
 served after a failed refresh says `stale_catalog`. Normal answers carry no `X-Den-Degraded`.
 
 `POST /embed` returns an int8 vector (`{"vector":…,"dims":1024,"model":"bge-m3"}`). By default Atlas
-forwards to the internal den-embed service. The same engine now lives in this workspace under `embed/`, so
-an opt-in build can run it in-process without changing the HTTP contract. The compatibility `den-embed`
-binary uses that exact library too, which lets den-dataset keep using the same path while deployment moves.
-Only Atlas is exposed.
+forwards to the internal den-embed service. The engine lives in this workspace under `embed/`, and
+den-dataset uses the same `den-embed` binary. Only Atlas is exposed.
 
 Title search (`TITLE_SEARCH`) builds an in-memory index of the 100k most popular movies and series in
 TMDB's daily ID exports — downloaded once a day, gunzipped straight into the scanner, nothing written to
@@ -221,7 +219,7 @@ index does. They return TMDB ids only; clients hydrate titles themselves. The in
 and stay for the life of the process; a query that arrives before the load has finished waits for it. The
 descriptor carries `"queries":true` when they're on.
 Semantic search and the facet lane's theme ranking embed the query through the configured embedding engine
-(`EMBED_URL`, or the opt-in local engine). Unified
+(`EMBED_URL`). Unified
 query search scans both plot and premise vectors when the latter exist, normalises each scan against its own
 distribution, and lets the stronger one spend the single semantic weight; a missing premise index preserves
 plot-only behaviour. The facet lane reads the store's country, language, year and vote columns — it used to
@@ -486,9 +484,7 @@ Every variable is optional; the binary reads the process environment only (no `.
 | `JW_PROVIDERS` | all | provider subset for an install with no `<region>_<codes>` segment |
 | `JW_CACHE_TTL_SECS` | `21600` | in-process freshness of the catalog rows |
 | `CACHE_DIR` | unset | a writable directory the catalog rows are also kept in, so a restart serves them instead of asking TMDB or JustWatch again; written only when a row is refreshed. TMDB's kept numbers and credits live here too (`tmdb-votes.tsv`, `tmdb-credits.tsv`, `tmdb-sweep.tsv`), and nowhere else. Unset ⇒ memory only |
-| `EMBED_URL` | unset | den-embed base URL for `POST /embed`; it wins over `EMBED_LOCAL` during migration |
-| `EMBED_LOCAL` | off | with an `embedded-model` build, `1` runs the workspace's engine in Atlas after its model/dims/vector-epoch/token-cap exactly match the corpus and a real inference canary succeeds; without a ready engine `/embed` answers `503` |
-| `EMBED_MODEL_DIR` | `/models` | model directory for the local engine; its other settings are the den-embed variables prefixed with `EMBED_` |
+| `EMBED_URL` | unset | den-embed base URL for `POST /embed`; unset ⇒ `/embed` answers `503` |
 | `INDEX_QUERIES` | off | `1` turns on the `/index/…` routes (taxonomy, label rows, More Like This, neighbours, semantic and facet search, filters, labels, taste scores, suggestions); the indexes load as atlas starts and stay loaded |
 | `ATLAS_CPU_JOBS` | visible CPUs minus one, at most `4` | simultaneous local full-corpus scans/rankings; its bounded queue holds twice this many requests for 100 ms, then answers `503` with `Retry-After` |
 | `ATLAS_BODY_JOBS` | `4` | simultaneous POST body aggregations; its bounded queue holds twice this many requests for 100 ms, then answers `503` with `Retry-After`. An upload that does not finish in 30 seconds answers `408` and releases its slot |
@@ -521,7 +517,6 @@ predictable.
 ```sh
 scripts/fetch-dataset.sh   # prep ./data from the den-dataset `data-latest` release (labels + vectors + gzip + meta)
 cargo run                  # http://localhost:8080  (add /manifest.json in Den → Plugins)
-cargo run --features embedded-model  # opt-in local-engine build; still needs EMBED_LOCAL=1 and model files
 cargo test                 # the caching layer (ETag / Range / gzip / 304), routes, catalog, shutdown
 cargo fmt --all --check    # CI gates on this — see below if the command is missing
 scripts/release.sh --prepare 0.96.15 # opens a VERSION-only PR when a future release needs a bump
@@ -581,21 +576,20 @@ filesystem as an unprivileged user (uid 65532) and a memory cap of about 256 MiB
 - Pull a new image (`ghcr.io/oxyc/den-atlas:<tag>`), check `/health` and `/manifest.json` report the expected
   version, and keep the previous digest to roll back to.
 - `EMBED_URL` (for example `http://den-embed:8080` on a shared container network) enables `POST /embed`; see
-  [`docs/EMBED-MIGRATION.md`](docs/EMBED-MIGRATION.md) for the unactivated local path.
+  [`docs/EMBED-MIGRATION.md`](docs/EMBED-MIGRATION.md) for the service.
 
 **Release images.** Main CI builds `ghcr.io/oxyc/den-atlas:candidate-<sha>` for every main commit while its
 tests run, starts it and checks `/manifest.json` reports `VERSION`, scans it, and records its digest. It also
 builds, probes and scans `ghcr.io/oxyc/den-atlas-embed`, the compatibility service consumed under the
-cross-repository gates in [`docs/EMBED-MIGRATION.md`](docs/EMBED-MIGRATION.md), and the currently unused
-`ghcr.io/oxyc/den-atlas-integrated` image from the same bake. When `VERSION` needs to change,
+cross-repository gates in [`docs/EMBED-MIGRATION.md`](docs/EMBED-MIGRATION.md). When `VERSION` needs to change,
 `scripts/release.sh --prepare X.Y.Z` opens the required version-only pull request
 and stops without tagging or publishing. After it merges, update the checkout to `main` and run
 `scripts/release.sh X.Y.Z`. Publishing never writes or pushes directly to protected `main`; it waits for that exact
 merged commit's main CI and only then creates `vX.Y.Z`. `Cargo.toml` is never changed, so the cached Rust build is
-reused and the image carries the version as `DEN_VERSION`. The tag's `docker-publish` run verifies and signs all
-three exact digests, adds
+reused and the image carries the version as `DEN_VERSION`. The tag's `docker-publish` run verifies and signs both
+exact digests, adds
 their `:X.Y.Z`, `:X.Y`, `:X` and `:sha-` tags and moves each package's `:latest`; it does not rebuild or
-retest. Publishing either optional package does not enable Atlas's in-process engine.
+retest.
 
 `docker-publish` also runs every Monday: the weekly run rebuilds the newest `v*` tag (never `main`) from its
 digest-pinned bases with refreshed OS packages and no build cache, and publishes it as

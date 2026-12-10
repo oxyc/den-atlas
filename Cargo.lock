@@ -387,7 +387,6 @@ dependencies = [
  "base64 0.23.1",
  "blake2",
  "bytes",
- "den-embed",
  "den-index",
  "den-store",
  "den-titlesearch",
@@ -401,7 +400,6 @@ dependencies = [
  "sha2",
  "tokio",
  "tokio-stream",
- "tower",
  "unicode-normalization",
 ]
 
