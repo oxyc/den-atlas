@@ -1108,7 +1108,7 @@ async fn handle_catalog(
             if let Some(genre) = extra_value(extra, "genre").map(|genre| percent_decode(&genre)) {
                 let indexes = match loaded_indexes(state).await {
                     Ok(indexes) => indexes,
-                    Err(resp) => return resp,
+                    Err(resp) => return *resp,
                 };
                 filtered = crate::stremio::filter_genre(&filtered, type_, indexes.as_deref(), &genre);
             }
@@ -1134,13 +1134,13 @@ async fn handle_catalog(
 }
 
 /// The indexes, loading them if they are not yet; `None` without `INDEX_QUERIES`. A failed load is the 503 to answer.
-async fn loaded_indexes(state: &AppState) -> Result<Option<Arc<crate::queries::Indexes>>, Response> {
+async fn loaded_indexes(state: &AppState) -> Result<Option<Arc<crate::queries::Indexes>>, Box<Response>> {
     let Some(queries) = state.index.as_ref() else { return Ok(None) };
     match queries.get(|| ()).await {
         Ok((indexes, _)) => Ok(Some(indexes)),
         Err(e) => {
             eprintln!("index load failed: {e}");
-            Err(unavailable_response(r#"{"error":"index_unavailable"}"#, RELOAD_WAIT))
+            Err(Box::new(unavailable_response(r#"{"error":"index_unavailable"}"#, RELOAD_WAIT)))
         }
     }
 }
@@ -1165,7 +1165,7 @@ async fn handle_meta(
     };
     let indexes = match loaded_indexes(state).await {
         Ok(indexes) => indexes,
-        Err(resp) => return resp,
+        Err(resp) => return *resp,
     };
     let export = state.titles.as_ref().and_then(|titles| titles.index());
     match crate::stremio::meta_json(indexes.as_deref(), export.as_deref(), media_type, &id, asked) {
