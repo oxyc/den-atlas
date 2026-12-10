@@ -272,11 +272,12 @@ async fn rank(
     };
     let maturity_snapshot =
         runtime_snapshot.map(|runtime| indexes.maturity_snapshot_from(request.maturity(), runtime));
-    // Reserve the whole local recommendation job, not merely its final blocking closure. Building an embedding
-    // plan and materialising cached catalogue lists also do synchronous work; letting an overload wave perform
-    // those first made a nominal 100 ms admission refusal take seconds. Catalogue routes and catalogue refresh
-    // have their own admission and remain outside this permit.
-    let cpu_permit = match state.admission.cpu_permit().await {
+    // The local job holds a CPU permit for its synchronous stages only: the embedding plan now, the ranking below.
+    // Taking the first before any of that work is what keeps an overload wave's refusal at the 100 ms wait rather
+    // than seconds of plan building. Neither permit is held across a network await: a slow den-embed or a cold
+    // catalogue fetch would otherwise pin one of the gate's few slots and refuse every ranking, search and row
+    // request meanwhile. Catalogue routes and catalogue refresh have their own admission.
+    let plan_permit = match state.admission.cpu_permit().await {
         Ok(permit) => permit,
         Err(_) => return Err(Box::new(overloaded(crate::admission::Class::Cpu))),
     };
@@ -294,6 +295,7 @@ async fn rank(
     let requests = crate::recommend::library_embedding_requests(&indexes, &request);
     let (mut library_embeddings, missing) =
         library_embedding_plan(&state.library_embed_memo, &space, dims, requests);
+    drop(plan_permit);
     if state.embed.as_ref().is_some_and(EmbedProxy::available) && !missing.is_empty() {
         let texts: Vec<_> = missing.iter().map(|(_, _, text)| text.clone()).collect();
         match embed_batch_upstream(state, &texts).await {
@@ -316,6 +318,10 @@ async fn rank(
     let listing = Instant::now();
     let lists = crate::recommend::lists(state, &config, &request).await;
     let listed = listing.elapsed();
+    let cpu_permit = match state.admission.cpu_permit().await {
+        Ok(permit) => permit,
+        Err(_) => return Err(Box::new(overloaded(crate::admission::Class::Cpu))),
+    };
     let ranking = Instant::now();
     let version = state.dataset.as_ref().map(|ds| ds.meta.dataset_version.clone());
     // TMDB's export popularity, for the titles no client hint describes (`TITLE_SEARCH`).

@@ -883,9 +883,9 @@ async fn a_heavy_index_route_refuses_explicitly_while_static_index_metadata_stay
     assert_eq!(get(&state, "/index/taxonomy.json").await.status(), StatusCode::OK);
 }
 
-/// Recommendation reserves its local-work slot before asking for the catalogue lists it will rank. Otherwise
-/// every request in an overload wave can still perform synchronous list materialisation before discovering
-/// that the final rank is full, and the nominal short refusal takes seconds.
+/// Recommendation reserves a local-work slot before building its embedding plan or asking for the catalogue
+/// lists it will rank. Otherwise every request in an overload wave can still perform that synchronous work
+/// before discovering that the rank is full, and the nominal short refusal takes seconds.
 #[tokio::test]
 async fn recommendation_refuses_before_its_catalogue_lookup() {
     let dir = std::env::temp_dir().join(format!("den-atlas-admission-recommend-{}", std::process::id()));
@@ -904,6 +904,63 @@ async fn recommendation_refuses_before_its_catalogue_lookup() {
     assert_eq!(busy.status(), StatusCode::SERVICE_UNAVAILABLE);
     assert!(body_of(busy).await.contains(r#""class":"cpu""#));
     assert!(started.elapsed() < std::time::Duration::from_millis(250));
+}
+
+/// A recommendation waiting on den-embed holds no CPU slot: the gate has one slot here, and another job
+/// needing it is admitted while the embed call is still pending. Its own ranking then takes a slot afterwards.
+#[tokio::test]
+async fn a_recommendation_waiting_on_den_embed_holds_no_cpu_slot() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    // A den-embed that takes every connection and never answers.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let silent = tokio::spawn({
+        let accepted = Arc::clone(&accepted);
+        async move {
+            let mut open = Vec::new();
+            while let Ok((sock, _)) = listener.accept().await {
+                open.push(sock);
+                accepted.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+    });
+    let mut state = index_state("den-atlas-recommend-embed-pending");
+    {
+        let state = Arc::get_mut(&mut state).unwrap();
+        state.admission = crate::admission::Admission::new(1, 0, 1, 0, std::time::Duration::from_millis(50));
+        state.embed = Some(crate::EmbedProxy {
+            transport: crate::EmbedTransport::Remote {
+                client: reqwest::Client::new(),
+                base: format!("http://{addr}"),
+            },
+            inflight: Arc::new(tokio::sync::Semaphore::new(4)),
+            readiness: Arc::new(std::sync::Mutex::new(crate::EmbedReadiness::Ready)),
+        });
+    }
+    // Loaded up front, so the index's own warm-up call is not the connection counted below.
+    state.index.as_ref().unwrap().get(|| ()).await.unwrap();
+    // A library title the index has no vector for, so its hint is embedded.
+    let body = r#"{"surface":"movies","library":[{"type":"movie","id":424242,"weight":1,
+        "hint":{"title":"Unknown","overview":"A story the index has never heard of."}}]}"#;
+    let pending = tokio::spawn({
+        let state = Arc::clone(&state);
+        async move { post(&state, "/recommend", body).await.status() }
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while accepted.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the recommendation asked den-embed");
+
+    let [cpu, _] = state.admission.snapshots();
+    assert_eq!(cpu.active, 0, "the pending embed call holds a CPU slot");
+    assert_eq!(state.admission.cpu(|| 7).await.unwrap(), 7, "another CPU job is admitted meanwhile");
+    assert!(!pending.is_finished(), "the recommendation is still waiting on den-embed");
+    pending.abort();
+    silent.abort();
 }
 
 fn maturity_index_state(name: &str) -> Arc<AppState> {
