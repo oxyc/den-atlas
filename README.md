@@ -84,18 +84,23 @@ future upgrade. That was two taxonomy generations out of date.)*
 `datasetVersion`/`embeddingModel`/`taxonomyVersion` still say when the dataset moved — a client caching
 answers keys on them, and a change of `embeddingModel` invalidates every query vector with it.
 
-## Catalogs (JustWatch)
-Alongside the dataset, Atlas serves Stremio **catalog** rows of "most popular" titles per streaming
-service — `Popular on Netflix`, `Max`, `Prime Video`, `Disney+`, `Apple TV+` — plus a headline
-**Trending Everywhere** row that unions the services and re-ranks by inverse-rank-sum (a title trending
-on several services floats up). Data is the unofficial **JustWatch** GraphQL API (public, tokenless),
-fetched server-side and cached in-process (~6h, serve-stale-on-error). Each meta carries the **IMDb id**
-(a plain Stremio client + Cinemeta resolve the detail page from it) plus JustWatch's **TMDB id** as
-`moviedb_id` — the key the Den app maps rows through (it bridges everything via TMDB). No TMDB API calls,
-no JustWatch-backed `meta` (the `meta` resource listed under Routes is answered from the store, not from
-JustWatch). The module is fully **isolated**: if JustWatch breaks,
-catalog rows go empty and the dataset resource is unaffected; with no outbound internet the rows are simply empty. Tunables:
-`JW_COUNTRY`, `JW_PROVIDERS`, `JW_CACHE_TTL_SECS`. Catalog data from JustWatch.
+## Catalogs
+Alongside the dataset, Atlas serves Stremio **catalog** rows per streaming service — "Popular on <service>" and
+"New on <service>" — plus a headline **Trending Everywhere** row over the install's services (docs/CATALOG.md):
+
+- **Popular on <service>**: the service's own Top 10 (Movie of the Night, `MOTN_KEY`), then TMDB's most popular
+  titles streaming on it in the country with a subscription (`discover` with a watch-provider filter, through
+  `TMDB_PROXY`), paged with `skip` as deep as TMDB lists them.
+- **Trending Everywhere**: the services' Top 10s ranked together by inverse-rank-sum (a title charting on several
+  floats up), then TMDB's trending titles of the week that stream on one of the services in the country.
+- **New on <service>**: what was added to the service (Movie of the Night), then JustWatch's new titles only with
+  `JUSTWATCH_NEW_ROWS=1`. Without it, and with no fresh additions, the service's recent releases from TMDB.
+
+JustWatch is asked for nothing else. Rows are cached (~6h, serve-stale-on-error). Each meta carries the **IMDb id**
+where one is known (a plain Stremio client + Cinemeta resolve the detail page from it), else `tmdb:<id>`, which
+atlas's own `meta` answers, plus the **TMDB id** as `moviedb_id` — the key the Den app maps rows through. The module
+is **isolated**: if an upstream breaks, rows serve their last good copy or go empty and the dataset resource is
+unaffected. Tunables: `JW_COUNTRY`, `JW_PROVIDERS`, `JW_CACHE_TTL_SECS`, `JUSTWATCH_NEW_ROWS`.
 
 Each manifest catalog keeps Stremio's required canonical-English `name` and also publishes an additive
 `heading: {id, args, fallback}`. The id is locale-neutral, args such as a service name are verbatim,
@@ -121,7 +126,7 @@ and it caches everything by URL with correct revalidation.
 | `manifest.json` | `max-age=3600, stale-while-revalidate=600, stale-if-error=86400` |
 | `dataset.json` | `max-age=300, stale-while-revalidate=3600, stale-if-error=86400` |
 | `/index/…` GET, title search | `max-age=300, s-maxage=2592000, stale-while-revalidate=86400` (answers move only with the dataset, and a deploy purges them); `max-age=300` when a search should have been ranked through den-embed and wasn't; `max-age=300, s-maxage=300, stale-while-revalidate=300` when runtime maturity providers shaped it |
-| a JustWatch row | `max-age=3600, stale-while-revalidate=86400, stale-if-error=86400`; `max-age=60` for a stale or empty fallback |
+| a catalog row | `max-age=3600, stale-while-revalidate=86400, stale-if-error=86400`; `max-age=60` for a stale or empty fallback |
 
 A public answer with an `s-maxage` also carries `CDN-Cache-Control: max-age=<s-maxage>[, stale-while-revalidate=…],
 stale-if-error=604800`, so Cloudflare (which reads it in place of `Cache-Control`) may hand out its copy for a week
@@ -134,7 +139,7 @@ dataset's embedding model and width, so a repeated search does not call den-embe
 | Route | Returns |
 |---|---|
 | `GET /`, `GET /configure` | landing/configure page: pick region + services, get the install URL |
-| `GET /health` | always `200`: `{"status":"ok"}`, or `{"status":"degraded","reason":…,"detail":…}` with reason `dataset_unavailable`, `embed_unavailable` (the configured local engine failed identity validation or its real inference canary), `stale_catalog` (last JustWatch refresh failed), `catalog_schema_suspect` (a served chart came back mostly empty) or `facts_unusable` (the dataset declares a facts file the last index load couldn't read; `/recommend` and search run without facts) |
+| `GET /health` | always `200`: `{"status":"ok"}`, or `{"status":"degraded","reason":…,"detail":…}` with reason `dataset_unavailable`, `embed_unavailable` (the configured local engine failed identity validation or its real inference canary), `stale_catalog` (the last catalog row refresh, from TMDB or JustWatch's New rows, failed), `catalog_schema_suspect` (a JustWatch New row came back mostly empty) or `facts_unusable` (the dataset declares a facts file the last index load couldn't read; `/recommend` and search run without facts) |
 | `GET /manifest.json` | the `dataset` + `catalog` manifest, plus `meta` when `INDEX_QUERIES` or `TITLE_SEARCH` is on (also under a `/<region>_<codes>/` install prefix). `idPrefixes` names exactly the ids that meta answers: `tt` with `INDEX_QUERIES`, `tmdb:` with either |
 | `GET /dataset.json` | the descriptor — what the dataset IS (`datasetVersion`, `taxonomyVersion`, `embeddingModel`, `dims`, `count`, `quantization`, `signature`, the `embed`/`queries` capability flags). It names no files to download; `503` when the dataset did not load |
 | `GET /catalog/<type>/<id>[/<extra>].json` | a "most popular" row of `{id,type,name,poster}` metas. With `INDEX_QUERIES` on it takes an optional `genre` extra (the labels' genre names, declared as the extra's `options`) and keeps the titles the labels or the Wikidata facts give that genre |
@@ -190,11 +195,11 @@ the public store or another exported artifact.
 Every response carries `Access-Control-Allow-Origin: *` and `OPTIONS` answers the CORS preflight. An
 unknown path — and a refused `/metrics` — is a `404` `{"error":"not_found"}` with `cache-control: no-store`.
 
-Catalog rows, `/embed` and the `/index/…` answers carry `Server-Timing`: `justwatch;dur=<ms>` when the row
+Catalog rows, `/embed` and the `/index/…` answers carry `Server-Timing`: `upstream;dur=<ms>` when the row
 was fetched upstream or `cache;desc=hit` when it came from the cache (plus `cache;desc=stale` when the
 last-good copy was served), `embed;dur=<ms>` for the den-embed call, and `total;dur=<ms>`. An answer that
 is stale or a fallback carries `X-Den-Degraded: <reason>` with /health's reason slug — a catalog row
-served after a failed JustWatch refresh says `stale_catalog`. Normal answers carry no `X-Den-Degraded`.
+served after a failed refresh says `stale_catalog`. Normal answers carry no `X-Den-Degraded`.
 
 `POST /embed` returns an int8 vector (`{"vector":…,"dims":1024,"model":"bge-m3"}`). By default Atlas
 forwards to the internal den-embed service. The same engine now lives in this workspace under `embed/`, so
@@ -428,7 +433,7 @@ are refused.
 the install's country; none picked, every service the install carries. A service channel (one service's page)
 adds `service: {id,country?}` in the same shape, and its slides are then only titles atlas can show are on
 that service in that country. Atlas holds no per-title availability, so that means titles one of its lists
-for that service named — "new on" and "popular on" (JustWatch, filtered by that country's package), the
+for that service named — "new on" and "popular on" (TMDB's titles streaming on it in that country), the
 service's Movie of the Night Top 10 and additions, and Trending Everywhere read over that one service, i.e.
 its own trending chart — plus the client's `candidates`, which a channel sends from its own rows and which
 are trusted as the service's catalogue. The personal pool's whole-catalogue titles, other services' lists
@@ -480,20 +485,21 @@ Every variable is optional; the binary reads the process environment only (no `.
 | `JW_COUNTRY` | `US` | catalog country when an `auto` install forwards none |
 | `JW_PROVIDERS` | all | provider subset for an install with no `<region>_<codes>` segment |
 | `JW_CACHE_TTL_SECS` | `21600` | in-process freshness of the catalog rows |
-| `CACHE_DIR` | unset | a writable directory the catalog rows are also kept in, so a restart serves them instead of asking JustWatch again; written only when a row is refreshed. TMDB's kept numbers and credits live here too (`tmdb-votes.tsv`, `tmdb-credits.tsv`, `tmdb-sweep.tsv`), and nowhere else. Unset ⇒ memory only |
+| `CACHE_DIR` | unset | a writable directory the catalog rows are also kept in, so a restart serves them instead of asking TMDB or JustWatch again; written only when a row is refreshed. TMDB's kept numbers and credits live here too (`tmdb-votes.tsv`, `tmdb-credits.tsv`, `tmdb-sweep.tsv`), and nowhere else. Unset ⇒ memory only |
 | `EMBED_URL` | unset | den-embed base URL for `POST /embed`; it wins over `EMBED_LOCAL` during migration |
 | `EMBED_LOCAL` | off | with an `embedded-model` build, `1` runs the workspace's engine in Atlas after its model/dims/vector-epoch/token-cap exactly match the corpus and a real inference canary succeeds; without a ready engine `/embed` answers `503` |
 | `EMBED_MODEL_DIR` | `/models` | model directory for the local engine; its other settings are the den-embed variables prefixed with `EMBED_` |
 | `INDEX_QUERIES` | off | `1` turns on the `/index/…` routes (taxonomy, label rows, More Like This, neighbours, semantic and facet search, filters, labels, taste scores, suggestions); the indexes load as atlas starts and stay loaded |
 | `ATLAS_CPU_JOBS` | visible CPUs minus one, at most `4` | simultaneous local full-corpus scans/rankings; its bounded queue holds twice this many requests for 100 ms, then answers `503` with `Retry-After` |
 | `ATLAS_BODY_JOBS` | `4` | simultaneous POST body aggregations; its bounded queue holds twice this many requests for 100 ms, then answers `503` with `Retry-After`. An upload that does not finish in 30 seconds answers `408` and releases its slot |
-| `TMDB_PROXY` | unset | den-edge's TMDB proxy base (e.g. `http://den-edge:8080/tmdb`), which atlas asks for TMDB's vote counts, scores and credits (see above); atlas holds no TMDB key. Only alongside `INDEX_QUERIES`. Unset ⇒ atlas serves what `CACHE_DIR` keeps and asks for nothing |
+| `TMDB_PROXY` | unset | den-edge's TMDB proxy base (e.g. `http://den-edge:8080/tmdb`), which atlas asks for TMDB's vote counts, scores and credits (see above; only alongside `INDEX_QUERIES`) and for the lists behind the catalog rows (docs/CATALOG.md, 750 ms apart); atlas holds no TMDB key. Unset ⇒ atlas serves what `CACHE_DIR` keeps and asks for nothing, and the rows are Movie of the Night's alone |
 | `TMDB_DAILY_MAX` | `1500` | questions atlas asks the proxy in a UTC day, two seconds apart. A full vote sweep is ~4,800, so it spreads over a few days; den-edge's own ceiling (`TMDB_DAILY_MAX` there) is shared with the web app's guests and must leave room for this |
 | `MATURITY_PROVIDERS` | unset | comma-separated box-local maturity authorities: `kavi` (Finnish series), `imda` (Singapore films and episode-range TV submissions), and `kmrb` (Korean streaming movies/series; needs `KMRB_SERVICE_KEY`). Exact, unambiguous matches apply to viewers in every region, retain authority jurisdiction, and persist normalized observations under `CACHE_DIR`; no raw provider response enters dataset or release artifacts |
 | `KMRB_SERVICE_KEY` | unset | data.go.kr service key required only when `MATURITY_PROVIDERS` includes `kmrb`; it is sent to the gateway but never cached or logged |
 | `MATURITY_DAILY_MAX` | `4000` | upstream questions each maturity provider may ask in one UTC day |
 | `MATURITY_PACE_MS` | `250` | minimum pause between a maturity provider's upstream questions |
-| `MOTN_KEY` | unset | a Movie of the Night (Streaming Availability API) key. Each service's own daily Top 10 and what was added to it, per country, then lead the "Popular on" and "New on" rows and count as attention on `/recommend`; Netflix's US Top 10 reaches every billboard. Each service also gets "Leaving <service> Soon" and "Coming to <service>" rows (the next 30 days, read every 3 days while those rows are requested). Each list is fetched in the background only for the markets that request it, at most 30 requests per UTC day **per atlas process** (the free plan allows 1,000 a month), and kept in `CACHE_DIR`; run one refresher process or add shared quota coordination before using multiple replicas. If configured cache state cannot be written, no paid request is sent. A country the API lacks is read as a neighbour (Uruguay as Argentina). Unset ⇒ JustWatch alone |
+| `MOTN_KEY` | unset | a Movie of the Night (Streaming Availability API) key. Each service's own daily Top 10 and what was added to it, per country, then lead the "Popular on" and "New on" rows and count as attention on `/recommend`; Netflix's US Top 10 reaches every billboard. Each service also gets "Leaving <service> Soon" and "Coming to <service>" rows (the next 30 days, read every 3 days while those rows are requested). Each list is fetched in the background only for the markets that request it, at most 30 requests per UTC day **per atlas process** (the free plan allows 1,000 a month), and kept in `CACHE_DIR`; run one refresher process or add shared quota coordination before using multiple replicas. If configured cache state cannot be written, no paid request is sent. A country the API lacks is read as a neighbour (Uruguay as Argentina). Additions are read as subscriptions only (`<service>.subscription`); see docs/CATALOG.md for the budget. Unset ⇒ the rows are TMDB's alone |
+| `JUSTWATCH_NEW_ROWS` | off | `1` follows Movie of the Night's additions in each "New on <service>" row with JustWatch's new titles (its unofficial API; its terms forbid scraping). JustWatch is asked for nothing else, and not at all while this is off: a New row is then the additions alone, or the service's recent releases from TMDB when there are no fresh additions. Credited in `denAttribution` only when on |
 | `TVMAZE` | on | `0` turns off `/airing/tv/…` and every TVmaze request. On, a series is looked up and fetched once when first asked for, in the background (at most one request at a time, ~17 per 10 s against TVmaze's 20). A lookup's show is fetched next; title pages alternate with whole-following batches, batches rotate after each series, and due maintenance gets a turn after at most eight first answers. Shows are fetched again only when the one daily `/updates/shows` read says TVmaze changed one, or a month on. A series nobody asks for in a month is dropped. Kept in `CACHE_DIR` (`tvmaze.v1.json`); a 429 or 5xx is waited out as `Retry-After` asks. Credited in the manifest's `denAttribution` (CC BY-SA 4.0) |
 | `RECOMMEND_FIXTURES` | unset | a writable directory each `POST /recommend` is kept in as `<surface>.json` (a service channel's as `<surface>-service-<id>[-<country>].json`): the body as sent (the household's library included), atlas's lists for it and the moment it was ranked. `den-atlas replay <file>` ranks one again against `DATA_DIR` with that binary's scoring and prints every slide with why. Unset ⇒ nothing kept |
 | `TITLE_SEARCH` | off | `1` builds the daily title-search index and declares the `den-titles` search catalog. Off by default: the Den TV app fuses every addon search catalog into its text search |
@@ -611,7 +617,7 @@ Smoke test:
 curl -s localhost:8081/health                        # {"status":"ok"}, or "degraded" with a reason
 curl -s localhost:8081/manifest.json | jq .resources # ["dataset","catalog"]
 curl -s localhost:8081/dataset.json | jq '.count, .embeddingModel, .dims'
-curl -s localhost:8081/catalog/movie/jw-nfx.json | jq '.metas | length'  # live JustWatch (needs egress)
+curl -s localhost:8081/catalog/movie/jw-nfx.json | jq '.metas | length'  # live rows (needs TMDB_PROXY)
 curl -s -H "Authorization: Bearer $METRICS_TOKEN" localhost:8081/metrics  # only with METRICS_TOKEN set
 ```
 

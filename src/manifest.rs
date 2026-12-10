@@ -1,5 +1,5 @@
 //! The addon manifest: the `dataset` resource (the Den app's feature store) plus the `catalog` resource
-//! (JustWatch "most popular" rows, which depend on `JW_PROVIDERS`) and, when something answers it, the `meta`
+//! (the streaming-service rows, which depend on `JW_PROVIDERS`) and, when something answers it, the `meta`
 //! resource a stock Stremio client opens a title with (`stremio.rs`). serde serializes struct fields in
 //! declaration order; the body feeds the fnv ETag, so its bytes must be stable for a given config.
 
@@ -8,7 +8,7 @@ use crate::config::{Config, Region};
 use crate::titles;
 use serde::Serialize;
 
-const DESCRIPTION: &str = "A map of the catalog: derived labels (genre / subgenre / mood) + semantic vectors the Den app downloads and refreshes, plus \"most popular\" streaming catalogs. Derived data only; catalog data from JustWatch.";
+const DESCRIPTION: &str = "A map of the catalog: derived labels (genre / subgenre / mood) + semantic vectors the Den app downloads and refreshes, plus \"most popular\" streaming catalogs. Derived data only; catalog data from TMDB and Movie of the Night.";
 
 #[derive(Serialize)]
 struct BehaviorHints {
@@ -120,7 +120,8 @@ struct Manifest {
 /// browses catalogs as rows skips them). `soon` adds each service's leaving and coming rows (Movie of the Night on).
 /// `airing` credits TVmaze, whose schedules `/airing/tv/<tmdbId>` serves. `tmdb` credits TMDB, which atlas reads
 /// when `TMDB_PROXY` names a proxy or the title search reads TMDB's daily export. `index` (`INDEX_QUERIES`) is what a
-/// meta for an IMDb id and the provider rows' `genre` extra are answered from.
+/// meta for an IMDb id and the provider rows' `genre` extra are answered from. `justwatch` credits JustWatch, which
+/// only the New rows ask, and only with `JUSTWATCH_NEW_ROWS`.
 ///
 /// The `meta` resource is declared when anything answers it: the store for the IMDb ids it holds, and the store or
 /// the title search's export for the `tmdb:` ids the search catalog lists a title by when it knows no IMDb id.
@@ -132,6 +133,7 @@ pub fn manifest_json(
     airing: bool,
     index: bool,
     tmdb: bool,
+    justwatch: bool,
 ) -> String {
     // Region `auto` → each catalog accepts a `country` extra the app forwards; a fixed country needs none.
     let auto = config.region == Region::Auto;
@@ -175,12 +177,12 @@ pub fn manifest_json(
         }
     }
     // The dataset is always derived from Wikipedia; the streaming rows credit only the sources this operator has on —
-    // Movie of the Night's lists with its key, JustWatch's catalogs with any provider configured.
+    // Movie of the Night's lists with its key, JustWatch's New rows when on and any provider is configured.
     let mut den_attribution = vec![WIKIPEDIA];
     if soon {
         den_attribution.push(MOVIE_OF_THE_NIGHT);
     }
-    if !config.providers.is_empty() {
+    if justwatch && !config.providers.is_empty() {
         den_attribution.push(JUSTWATCH);
     }
     if airing {
@@ -207,7 +209,7 @@ pub fn manifest_json(
         version: crate::release_version(),
         name: "Den Atlas",
         description: DESCRIPTION,
-        // dataset = the Den app's feature store; catalog = public "most popular" rows (JustWatch); meta = a title
+        // dataset = the Den app's feature store; catalog = public streaming-service rows; meta = a title
         // as the store describes it, for a stock Stremio client.
         resources,
         types: vec!["movie", "series"],
@@ -226,9 +228,10 @@ pub fn manifest_json(
 mod tests {
     use super::*;
 
-    /// The manifest with TMDB off, which is what every test below that is not about TMDB's credit asks for.
+    /// The manifest with TMDB and JustWatch off, which is what every test below that is not about their credits
+    /// asks for.
     fn manifest_json(config: &Config, title_search: bool, soon: bool, airing: bool, index: bool) -> String {
-        super::manifest_json(config, title_search, soon, airing, index, false)
+        super::manifest_json(config, title_search, soon, airing, index, false, false)
     }
 
     /// TMDB's required sentence is in the manifest when atlas reads TMDB (a proxy, or the title search's export)
@@ -236,8 +239,15 @@ mod tests {
     #[test]
     fn credits_tmdb_only_when_atlas_reads_it() {
         let credits = |title_search: bool, tmdb: bool| -> Vec<String> {
-            let json =
-                super::manifest_json(&Config::default_config(), title_search, false, false, false, tmdb);
+            let json = super::manifest_json(
+                &Config::default_config(),
+                title_search,
+                false,
+                false,
+                false,
+                tmdb,
+                false,
+            );
             let v: serde_json::Value = serde_json::from_str(&json).unwrap();
             v["denAttribution"]
                 .as_array()
@@ -290,8 +300,8 @@ mod tests {
         assert_eq!(by(titles::CATALOG_ID)["name"], titles::CATALOG_NAME);
     }
 
-    /// Wikipedia always; Movie of the Night only with its lists on, and JustWatch only with a provider configured —
-    /// an operator is never credited for a source they haven't turned on.
+    /// Wikipedia always; Movie of the Night only with its lists on, and JustWatch only with its New rows on and a
+    /// provider configured — an operator is never credited for a source they haven't turned on.
     #[test]
     fn credits_the_sources_this_install_uses() {
         let texts = |json: String| -> Vec<String> {
@@ -304,14 +314,22 @@ mod tests {
                 .collect()
         };
         let with_motn = texts(manifest_json(&Config::default_config(), false, true, false, false));
-        assert_eq!(with_motn.len(), 3);
+        assert_eq!(with_motn.len(), 2);
         assert!(with_motn[0].contains("Wikipedia"));
         assert!(with_motn[1].contains("Movie of the Night"));
-        assert!(with_motn[2].contains("JustWatch"));
+        assert!(
+            !with_motn.iter().any(|t| t.contains("JustWatch")),
+            "JustWatch is asked nothing: {with_motn:?}"
+        );
+        let justwatch =
+            texts(super::manifest_json(&Config::default_config(), false, true, false, false, false, true));
+        assert!(justwatch[2].contains("JustWatch"), "{justwatch:?}");
         let without = texts(manifest_json(&Config::default_config(), false, false, false, false));
         assert!(!without.iter().any(|t| t.contains("Movie of the Night")), "{without:?}");
         let none = Config { providers: Vec::new(), ..Config::default_config() };
         assert_eq!(texts(manifest_json(&none, false, false, false, false)).len(), 1, "Wikipedia alone");
+        let none_justwatch = texts(super::manifest_json(&none, false, false, false, false, false, true));
+        assert_eq!(none_justwatch.len(), 1, "no service rows, so nothing of JustWatch's is shown");
         let airing = texts(manifest_json(&none, false, false, true, false));
         assert_eq!(airing.len(), 2);
         assert!(airing[1].contains("TVmaze") && airing[1].contains("CC BY-SA 4.0"), "{airing:?}");

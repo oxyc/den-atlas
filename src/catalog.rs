@@ -1,17 +1,27 @@
-//! Catalog resource (docs/CATALOG-justwatch.md): per-provider "Popular on <service>" rows plus the
-//! aggregated "Trending Everywhere" row. Public and tokenless — additive to the dataset addon, and
-//! isolated: a JustWatch failure degrades to empty rows and never touches the dataset paths.
+//! Catalog resource (docs/CATALOG.md): per-service "Popular on <service>" and "New on <service>" rows plus the
+//! aggregated "Trending Everywhere" row. Public and tokenless — additive to the dataset addon, and isolated: an
+//! upstream failure degrades to empty rows and never touches the dataset paths.
+//!
+//! Where each row comes from:
+//! - **Popular on <service>**: the service's own Top 10 (Movie of the Night, `motn.rs`), then TMDB's most popular
+//!   titles streaming on it in the country (`tmdbrows.rs`), paged as deep as TMDB lists them.
+//! - **Trending Everywhere**: the selected services' Top 10s ranked together, then TMDB's trending titles of the week
+//!   that stream on one of them in the country.
+//! - **New on <service>**: what was added to the service (Movie of the Night), then — only with
+//!   `JUSTWATCH_NEW_ROWS` — JustWatch's new titles. Without it and with no fresh additions, the service's recent
+//!   releases from TMDB. JustWatch is asked for nothing else.
 
 use crate::cache::{Lookup, TtlCache};
 use crate::justwatch::{ObjectType, TrendingItem, TrendingSource};
 use crate::motn::{self, Motn};
+use crate::store::MappedStore;
+use crate::tmdbrows::{Discover, Order, Rows};
 use crate::util::lock;
 use den_index::MediaType;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
-use tokio::task::JoinSet;
 
 /// TMDB poster paths from the dataset's metadata sidecar, by (media type, tmdb id). The media type is half
 /// the key because TMDB's film and series id spaces overlap — 95 is Armageddon as a film, Buffy as a series.
@@ -19,11 +29,12 @@ type Posters = HashMap<(MediaType, u32), Box<str>>;
 
 #[derive(Debug)]
 pub struct Provider {
-    pub code: &'static str, // JustWatch package short-code
+    pub code: &'static str, // JustWatch package short-code, also the install config's name for the service
     pub id: &'static str,   // Stremio catalog id
     pub name: &'static str, // row title the client renders
-    /// Every JustWatch package id this service is known by, most common first. Identical to the TMDB
-    /// watch-provider ids (verified against both lists). Per-country: Prime is 119 in UY/FI, 9 in the US.
+    /// Every TMDB watch-provider id this service is known by, most common first — identical to JustWatch's
+    /// package ids (verified against both lists). Per-country: Prime is 119 in UY/FI, 9 in the US. TMDB is
+    /// asked for any of them, so no per-country lookup is needed.
     pub package_ids: &'static [i64],
     /// The service's id at Movie of the Night (`motn.rs`); empty for one it doesn't list.
     pub motn: &'static str,
@@ -33,9 +44,9 @@ pub struct Provider {
 // list for that country. Adding a service = one row here.
 // Providers are declared by their **stable JustWatch package ids**, not by short code — because BOTH the code
 // and the id are per-country. Amazon Prime Video is `prv`/119 in UY and FI but `amp`/9 in the US (verified
-// 2026-07-31), which is how a hardcoded code shipped an empty "Popular on Prime Video" row. The local code is
-// resolved per request from `packages(country)`; a service the country doesn't carry resolves to nothing and
-// its row is simply absent.
+// 2026-07-31), which is how a hardcoded code shipped an empty "Popular on Prime Video" row. TMDB is asked by
+// these ids directly. Only JustWatch's New rows (`JUSTWATCH_NEW_ROWS`) resolve the local code, per request from
+// `packages(country)`; a service the country doesn't carry resolves to nothing and that row is absent.
 //
 // `package_ids` lists every id a service is known by, most common first. The first is the primary — it's what
 // `denProviderId` publishes for back-compat — and all of them are published as `denProviderIds` so a client
@@ -75,7 +86,7 @@ const PROVIDERS: &[Provider] = &[
         motn: "skyshowtime",
     },
     Provider { code: "hlu", id: "jw-hlu", name: "Popular on Hulu", package_ids: &[15], motn: "hulu" },
-    // Services Movie of the Night doesn't list: their rows are JustWatch's alone.
+    // Services Movie of the Night doesn't list: their rows are TMDB's alone.
     Provider { code: "vip", id: "jw-vip", name: "Popular on Viaplay", package_ids: &[76], motn: "" },
     Provider { code: "tv4", id: "jw-tv4", name: "Popular on TV4 Play", package_ids: &[1944], motn: "" },
     Provider { code: "mp9", id: "jw-mp9", name: "Popular on Movistar Plus+", package_ids: &[2241], motn: "" },
@@ -332,10 +343,37 @@ pub struct CatalogState {
     posters: Option<Arc<Posters>>,
     /// Movie of the Night's kept lists, which lead a service's rows where they exist (`motn.rs`).
     motn: Option<Arc<Motn>>,
+    /// TMDB's lists, which follow the leads (`tmdbrows.rs`); `None` without `TMDB_PROXY`, leaving the leads alone.
+    tmdb: Option<Arc<Rows>>,
+    /// The dataset's store, which names the IMDb id of a title a TMDB list gives by its TMDB id.
+    store: Option<Arc<MappedStore>>,
+    /// Whether "New on <service>" follows the additions with JustWatch's new titles (`JUSTWATCH_NEW_ROWS`).
+    justwatch_new_rows: bool,
+    /// Whether TMDB lists more past a row's block, by the block's cache key. Absent (a block kept from before a
+    /// restart) reads as more, so a client paging on is answered by building the next block.
+    more: Mutex<HashMap<String, bool>>,
     /// The rows asked for lately, which `refresh_due` keeps fresh, by cache key.
     asked: Mutex<HashMap<String, Asked>>,
     /// Whether `refresh_due` is running, so an expired row can be served at once and left to it.
     refreshes_ahead: AtomicBool,
+}
+
+/// TMDB pages one block of a popular or recent row reads: five of 20 titles fill a Stremio page of 100.
+const DISCOVER_PAGES: u32 = 5;
+/// Trending pages one block reads. Most trending titles stream on none of a household's services, and each costs a
+/// lookup of where it streams, so a block is smaller.
+const TRENDING_PAGES: u32 = 2;
+/// Blocks one request may build past what is kept, so a client asking far ahead costs a bounded amount of TMDB.
+const BLOCKS_PER_ASK: u32 = 3;
+/// How many blocks' `more` answers are remembered before they are forgotten together.
+const MORE_KEPT: usize = 4_000;
+
+/// A row of a service, or the aggregate.
+#[derive(Clone, Copy)]
+enum Row {
+    Popular(&'static Provider),
+    New(&'static Provider),
+    Trending,
 }
 
 /// Removes a single-flight gate once nobody is using it.
@@ -416,10 +454,40 @@ impl CatalogState {
             last_refresh_ok: AtomicBool::new(true),
             upstream: Arc::new(tokio::sync::Semaphore::new(MAX_UPSTREAM_INFLIGHT)),
             motn: None,
+            tmdb: None,
+            store: None,
+            justwatch_new_rows: false,
+            more: Mutex::new(HashMap::new()),
             posters: None,
             asked: Mutex::new(HashMap::new()),
             refreshes_ahead: AtomicBool::new(false),
         }
+    }
+
+    /// The same, with TMDB's lists following the leads, its pages kept for the rows' TTL.
+    pub fn with_tmdb(self, source: Arc<dyn crate::tmdbrows::RowSource>) -> Self {
+        let ttl = self.ttl;
+        Self { tmdb: Some(Arc::new(Rows::new(source, ttl))), ..self }
+    }
+
+    /// The same, naming the IMDb id of every title the store knows when a TMDB list gives it.
+    pub fn with_store(self, store: Arc<MappedStore>) -> Self {
+        Self { store: Some(store), ..self }
+    }
+
+    /// The same, with "New on <service>" followed by JustWatch's new titles.
+    pub fn with_justwatch_new_rows(self, on: bool) -> Self {
+        Self { justwatch_new_rows: on, ..self }
+    }
+
+    /// Whether atlas asks TMDB for the rows, which the manifest credits.
+    pub fn asks_tmdb(&self) -> bool {
+        self.tmdb.is_some()
+    }
+
+    /// Whether JustWatch is asked for anything, which the manifest credits.
+    pub fn asks_justwatch(&self) -> bool {
+        self.justwatch_new_rows
     }
 
     /// The same, with its rows kept in `dir` across restarts (`CACHE_DIR`).
@@ -437,7 +505,8 @@ impl CatalogState {
         Self { posters: Some(posters), ..self }
     }
 
-    /// Whether the last JustWatch refresh succeeded — the `/health` freshness signal (ADDON-02).
+    /// Whether the last row refresh (TMDB, or JustWatch's New rows) succeeded — the `/health` freshness signal
+    /// (ADDON-02).
     pub fn fresh(&self) -> bool {
         self.last_refresh_ok.load(Ordering::Relaxed)
     }
@@ -463,8 +532,10 @@ impl CatalogState {
     /// Otherwise always valid JSON; on a source failure it serves last-good rows, else empty — both
     /// marked `fresh: false` so the handler can cache them briefly.
     ///
-    /// Once `refresh_due` runs, a JustWatch row someone asks for is kept fresh ahead of its expiry, so a request
-    /// never waits on JustWatch for it: an expired copy is served at once, and the refresher replaces it.
+    /// Once `refresh_due` runs, a row someone asks for is kept fresh ahead of its expiry, so a request never waits
+    /// on an upstream for it: an expired copy is served at once, and the refresher replaces it.
+    ///
+    /// This is a row's first block; `metas_page` reads deeper.
     pub async fn metas_json(
         &self,
         catalog_id: &str,
@@ -483,7 +554,48 @@ impl CatalogState {
                 }
             }
         }
-        self.fetch_row(catalog_id, stremio_type, country, providers, false).await
+        self.fetch_row(catalog_id, stremio_type, country, providers, 0, false).await
+    }
+
+    /// The row as deep as `skip` needs: its first block, then each further block TMDB lists, until the row holds
+    /// more than `skip` titles or ends. Every block is the whole row up to its depth, so the caller cuts the page at
+    /// `skip` from whichever block answers, and every page comes from one consistent list.
+    pub async fn metas_page(
+        &self,
+        catalog_id: &str,
+        stremio_type: &str,
+        country: &str,
+        providers: &[&'static Provider],
+        skip: usize,
+    ) -> Option<CatalogResponse> {
+        let mut answer = self.metas_json(catalog_id, stremio_type, country, providers).await?;
+        let Some(key) = row_key(catalog_id, stremio_type, country, providers) else { return Some(answer) };
+        let mut block = 0;
+        let mut built = 0;
+        while metas_len(&answer.body) <= skip && built < BLOCKS_PER_ASK && self.more_after(&key, block) {
+            block += 1;
+            let Some(deeper) =
+                self.fetch_row(catalog_id, stremio_type, country, providers, block, false).await
+            else {
+                break;
+            };
+            built += u32::from(deeper.upstream.is_some());
+            answer = deeper;
+        }
+        Some(answer)
+    }
+
+    /// Whether TMDB lists more past this block of the row; a block whose answer isn't remembered reads as more.
+    fn more_after(&self, key: &str, block: u32) -> bool {
+        lock(&self.more).get(&block_key(key, block)).copied().unwrap_or(true)
+    }
+
+    fn note_more(&self, block_key: &str, more: bool) {
+        let mut kept = lock(&self.more);
+        if kept.len() >= MORE_KEPT && !kept.contains_key(block_key) {
+            kept.clear();
+        }
+        kept.insert(block_key.to_owned(), more);
     }
 
     /// Remember that a row was asked for, so the refresher keeps it fresh for `ASKED_FOR`.
@@ -537,18 +649,20 @@ impl CatalogState {
             due.into_iter().take(REFRESHES_PER_PASS).map(|(_, a)| a).collect()
         };
         for row in &due {
-            self.fetch_row(&row.catalog_id, row.stremio_type, &row.country, &row.providers, true).await;
+            self.fetch_row(&row.catalog_id, row.stremio_type, &row.country, &row.providers, 0, true).await;
         }
         due.len()
     }
 
-    /// `metas_json` without keeping rows ahead: read the cache, else fetch. `force` fetches even over a fresh row.
+    /// One block of a row without keeping rows ahead: read the cache, else build it. `force` builds even over a
+    /// fresh block. Block 0 is the row as a first page shows it; block `n` the same row read `n` blocks deeper.
     async fn fetch_row(
         &self,
         catalog_id: &str,
         stremio_type: &str,
         country: &str,
         providers: &[&'static Provider],
+        block: u32,
         force: bool,
     ) -> Option<CatalogResponse> {
         let obj = ObjectType::from_stremio(stremio_type)?;
@@ -564,15 +678,22 @@ impl CatalogState {
             let body = render_metas(&items, stremio_type, self.posters.as_deref());
             return Some(CatalogResponse { body, fresh: true, upstream: None, stale: false });
         }
-        let is_trending = catalog_id == TRENDING_ID && !providers.is_empty();
-        let resolved = resolve_catalog(catalog_id, providers);
-        // None: an unknown id, or not one of this install's selected providers.
-        let key = row_key(catalog_id, stremio_type, country, providers)?;
-        if let (Some((provider, is_new)), Some(motn)) = (resolved, &self.motn) {
-            if is_new {
-                motn.want_added(provider, country);
-            } else {
-                motn.want_top(provider, country);
+        let row = if catalog_id == TRENDING_ID && !providers.is_empty() {
+            Row::Trending
+        } else {
+            // None: an unknown id, or not one of this install's selected providers.
+            match resolve_catalog(catalog_id, providers)? {
+                (provider, true) => Row::New(provider),
+                (provider, false) => Row::Popular(provider),
+            }
+        };
+        let key = block_key(&row_key(catalog_id, stremio_type, country, providers)?, block);
+        if let Some(motn) = &self.motn {
+            match row {
+                Row::New(provider) => motn.want_added(provider, country),
+                Row::Popular(provider) => motn.want_top(provider, country),
+                // The aggregate is led by every selected service's Top 10.
+                Row::Trending => providers.iter().for_each(|provider| motn.want_top(provider, country)),
             }
         }
         if let (false, Lookup::Fresh(v)) = (force, self.cache.get(&key)) {
@@ -595,72 +716,8 @@ impl CatalogState {
         }
 
         let started = Instant::now();
-        let fetched: Option<Aggregate> = if is_trending {
-            self.aggregate(obj, country, providers).await
-        } else {
-            let (provider, is_new) = resolved.unwrap();
-            // A code we cannot resolve is a REFRESH failure, not an unknown route. Propagating None
-            // with `?` returned 404 from a catalog the manifest advertises, and did it BEFORE the
-            // arm below that clears last_refresh_ok — so the row a user asked for failed upstream
-            // while /health still said ok. It falls through to the same serve-stale/empty
-            // degradation as any other failed fetch now, which is also what the aggregate row does.
-            // Err = could not ask (a refresh failure → degrade below); Ok = an answer we can act on.
-            match self.packages_for(country).await {
-                Err(()) => None,
-                Ok(map) => match self.code_in(provider, &map) {
-                    // A closed semaphore is "could not ask", the same as the Err arm above, so it
-                    // degrades too. `return None` here would 404 a row the manifest advertises —
-                    // the exact bug the comment above says was fixed — and skip the arm that clears
-                    // last_refresh_ok, leaving /health green through it.
-                    Some(code) if is_new => match self.upstream.acquire().await {
-                        Err(_) => None,
-                        // Arrivals come back most-recently-added first; that order IS the row.
-                        Ok(_permit) => self
-                            .source
-                            .new_titles(&code, obj, country)
-                            .await
-                            .ok()
-                            .map(|items| Aggregate { items, complete: true }),
-                    },
-                    Some(code) => match self.upstream.acquire().await {
-                        Err(_) => None,
-                        // "Popular on <service>" = JustWatch's POPULAR sort, not TRENDING.
-                        Ok(_permit) => self
-                            .source
-                            .popular(&code, obj, country, "POPULAR")
-                            .await
-                            .ok()
-                            .map(|items| Aggregate { items, complete: true }),
-                    },
-                    // We asked and got an answer: this country simply doesn't carry the service,
-                    // so the row is absent rather than empty-but-present. (An answer we could NOT
-                    // get is the Err arm above, which degrades instead of 404ing a row the manifest
-                    // advertises.)
-                    None => return None,
-                },
-            }
-        };
-
-        // Movie of the Night's list leads a service's row where one is kept (`motn.rs`): the service's own Top 10, or
-        // what was added to it, newest first. JustWatch's row follows, less what the lead already holds.
-        let fetched = match (resolved, &self.motn) {
-            (Some((provider, is_new)), Some(motn)) => {
-                let kept = if is_new { motn.added(provider, country) } else { motn.top(provider, country) };
-                let lead = kept
-                    .map(|shows| motn::trending(&shows, matches!(obj, ObjectType::Show)))
-                    .unwrap_or_default();
-                if lead.is_empty() {
-                    fetched
-                } else {
-                    let complete = fetched.as_ref().is_none_or(|a| a.complete);
-                    Some(Aggregate {
-                        items: led_by(lead, fetched.map(|a| a.items).unwrap_or_default()),
-                        complete,
-                    })
-                }
-            }
-            _ => fetched,
-        };
+        // `Err` is a JustWatch answer that the country does not carry the service: that row is absent.
+        let Ok((fetched, more)) = self.build(row, obj, country, providers, block).await else { return None };
 
         let upstream = Some(started.elapsed());
         match fetched {
@@ -668,6 +725,7 @@ impl CatalogState {
             Some(a) if a.complete => {
                 let body = render_metas(&a.items, stremio_type, self.posters.as_deref());
                 self.cache.put(&key, body.clone());
+                self.note_more(&key, more);
                 self.last_refresh_ok.store(true, Ordering::Relaxed);
                 Some(CatalogResponse { body, fresh: true, upstream, stale: false })
             }
@@ -694,6 +752,167 @@ impl CatalogState {
                 Some(CatalogResponse { body, fresh: false, upstream, stale })
             }
         }
+    }
+
+    /// One block of a row, and whether TMDB lists more past it. Movie of the Night's list leads (`motn.rs`); what
+    /// follows it, less what the lead already holds, comes from TMDB, or for a New row with `JUSTWATCH_NEW_ROWS`
+    /// from JustWatch. `Ok(None)` is a refresh that produced nothing; `Err` only a JustWatch answer that the country
+    /// does not carry the service.
+    async fn build(
+        &self,
+        row: Row,
+        obj: ObjectType,
+        country: &str,
+        providers: &[&'static Provider],
+        block: u32,
+    ) -> Result<(Option<Aggregate>, bool), ()> {
+        let series = matches!(obj, ObjectType::Show);
+        let kept = |list: Option<Vec<motn::Show>>| list.map(|shows| motn::trending(&shows, series));
+        let motn = self.motn.as_ref();
+        match row {
+            Row::Popular(provider) => {
+                let lead = kept(motn.and_then(|m| m.top(provider, country))).unwrap_or_default();
+                let rest = self.discover(obj, provider, country, Order::Popular, block).await;
+                Ok(followed(lead, rest))
+            }
+            Row::New(provider) => {
+                // What was added to the service, newest first.
+                let lead = kept(motn.and_then(|m| m.added(provider, country))).unwrap_or_default();
+                if self.justwatch_new_rows {
+                    // JustWatch's arrivals come back most recently added first; that order is the row, one block.
+                    let rest = match self.justwatch_new(provider, obj, country).await? {
+                        Some(items) => (items, true, false),
+                        None => (Vec::new(), false, false),
+                    };
+                    return Ok(followed(lead, Some(rest)));
+                }
+                if !lead.is_empty() {
+                    return Ok((Some(Aggregate { items: lead, complete: true }), false));
+                }
+                // No fresh additions: the service's recent releases stand in, under the same row name.
+                Ok(followed(Vec::new(), self.discover(obj, provider, country, Order::Recent, block).await))
+            }
+            Row::Trending => {
+                // The selected services' own Top 10s ranked together: a title charting on several floats up.
+                let charts: Vec<Vec<TrendingItem>> = providers
+                    .iter()
+                    .filter_map(|provider| kept(motn.and_then(|m| m.top(provider, country))))
+                    .collect();
+                let lead = aggregate_inverse_rank(&charts);
+                Ok(followed(lead, self.trending(obj, country, providers, block).await))
+            }
+        }
+    }
+
+    /// TMDB's list of a service's titles in the country, pages 1 to the end of `block`; `None` without TMDB. The
+    /// items, whether every page answered, and whether TMDB lists more.
+    async fn discover(
+        &self,
+        obj: ObjectType,
+        provider: &Provider,
+        country: &str,
+        order: Order,
+        block: u32,
+    ) -> Option<(Vec<TrendingItem>, bool, bool)> {
+        let rows = self.tmdb.as_ref()?;
+        let today = crate::tmdb::civil((crate::tmdb::now_secs() / 86_400) as i64);
+        let query = Discover { obj, providers: provider.package_ids, country, order, today: &today };
+        let (mut listed, mut complete, mut total) = (Vec::new(), true, u32::MAX);
+        let last = DISCOVER_PAGES * (block + 1);
+        let mut page = 1;
+        while page <= last && page <= total {
+            match rows.discover(query, page).await {
+                Ok(answer) => {
+                    total = answer.total_pages;
+                    listed.extend(answer.titles.iter().cloned());
+                }
+                Err(()) => {
+                    complete = false;
+                    break;
+                }
+            }
+            page += 1;
+        }
+        let more = complete && page <= total.min(crate::tmdbrows::PAGE_CAP);
+        Some((self.items(&listed, obj), complete, more))
+    }
+
+    /// TMDB's trending titles of the week that stream on one of `providers` in the country, trending pages 1 to the
+    /// end of `block`, in TMDB's order; `None` without TMDB. As `discover`.
+    async fn trending(
+        &self,
+        obj: ObjectType,
+        country: &str,
+        providers: &[&'static Provider],
+        block: u32,
+    ) -> Option<(Vec<TrendingItem>, bool, bool)> {
+        let rows = self.tmdb.as_ref()?;
+        let ids: Vec<i64> = providers.iter().flat_map(|p| p.package_ids.iter().copied()).collect();
+        let (mut listed, mut complete, mut total) = (Vec::new(), true, u32::MAX);
+        let last = TRENDING_PAGES * (block + 1);
+        let mut page = 1;
+        while page <= last && page <= total {
+            let Ok(answer) = rows.trending(obj, page).await else {
+                complete = false;
+                break;
+            };
+            total = answer.total_pages;
+            for title in &answer.titles {
+                match rows.streams_on(obj, title.tmdb, country, &ids).await {
+                    Ok(true) => listed.push(title.clone()),
+                    Ok(false) => {}
+                    // Left out of this build and not pinned: the next refresh asks again.
+                    Err(()) => complete = false,
+                }
+            }
+            page += 1;
+        }
+        let more = complete && page <= total.min(crate::tmdbrows::PAGE_CAP);
+        Some((self.items(&listed, obj), complete, more))
+    }
+
+    /// TMDB titles as row items: by IMDb id where the store knows one, else as `tmdb:<id>`, which atlas's own meta
+    /// answers; ranked in list order.
+    fn items(&self, listed: &[crate::tmdbrows::Listed], obj: ObjectType) -> Vec<TrendingItem> {
+        let media = match obj {
+            ObjectType::Movie => MediaType::Movie,
+            ObjectType::Show => MediaType::Tv,
+        };
+        listed
+            .iter()
+            .enumerate()
+            .map(|(rank, title)| TrendingItem {
+                imdb: self
+                    .store
+                    .as_ref()
+                    .and_then(|store| store.imdb_id(media, title.tmdb).map(str::to_owned))
+                    .unwrap_or_else(|| format!("tmdb:{}", title.tmdb)),
+                moviedb: Some(i64::from(title.tmdb)),
+                title: title.title.clone(),
+                rank,
+                year: title.year,
+                at: None,
+                poster: title.poster.clone(),
+            })
+            .collect()
+    }
+
+    /// JustWatch's new titles on the service, most recently added first: `Ok(None)` when it could not be asked,
+    /// `Err` when the country does not carry the service.
+    async fn justwatch_new(
+        &self,
+        provider: &Provider,
+        obj: ObjectType,
+        country: &str,
+    ) -> Result<Option<Vec<TrendingItem>>, ()> {
+        // A code we cannot resolve is a REFRESH failure, not an unknown route: it degrades to stale or empty rather
+        // than 404ing a row the manifest advertises, and clears last_refresh_ok on the way.
+        let Ok(map) = self.packages_for(country).await else { return Ok(None) };
+        // We asked and got an answer: this country simply doesn't carry the service, so the row is absent.
+        let code = self.code_in(provider, &map).ok_or(())?;
+        // A closed semaphore is "could not ask", the same as a failed package lookup, so it degrades too.
+        let Ok(_permit) = self.upstream.acquire().await else { return Ok(None) };
+        Ok(self.source.new_titles(&code, obj, country).await.ok())
     }
 
     /// The country's package list, fetched at most once per call. An empty result (JustWatch down)
@@ -785,66 +1004,43 @@ impl CatalogState {
             .iter()
             .find_map(|id| map.iter().find(|(pid, _)| pid == id).map(|(_, code)| code.clone()))
     }
+}
 
-    /// "Trending Everywhere": union across providers, re-ranked by inverse-rank-sum. Providers are
-    /// fetched concurrently so a cold miss costs ~one provider's latency, not the sum. `None` when no
-    /// provider produced a list, so the caller can serve stale rather than publish an empty row.
-    /// Results are placed by provider index to keep the dedupe representative deterministic
-    /// regardless of completion order.
-    async fn aggregate(
-        &self,
-        obj: ObjectType,
-        country: &str,
-        providers: &[&'static Provider],
-    ) -> Option<Aggregate> {
-        let mut slots: Vec<Option<Vec<TrendingItem>>> = vec![None; providers.len()];
-        let mut set: JoinSet<(usize, Result<Vec<TrendingItem>, ()>)> = JoinSet::new();
-        // ONE package fetch for the whole aggregate. This was awaited per provider, and a failing
-        // lookup is deliberately not cached, so a JustWatch blip cost a full 8s timeout per provider
-        // serially — ~64s for the default seven, inside a single request with no server-side
-        // deadline, while every concurrent request for the key queued behind the single-flight gate
-        // and the client's retries each started another seven.
-        let Ok(map) = self.packages_for(country).await else {
-            return None; // could not ask → serve stale rather than publish a union of nothing
-        };
-        for (i, p) in providers.iter().enumerate() {
-            let src = Arc::clone(&self.source);
-            let Some(code) = self.code_in(p, &map) else { continue };
-            let country = country.to_owned();
-            // The aggregate IS "Trending Everywhere" → TRENDING, on purpose (distinct from the Popular rows).
-            let permits = Arc::clone(&self.upstream);
-            set.spawn(async move {
-                let Ok(_permit) = permits.acquire().await else { return (i, Err(())) };
-                (i, src.popular(&code, obj, &country, "TRENDING").await)
-            });
-        }
-        let mut asked = 0usize;
-        let mut answered = 0usize;
-        while let Some(joined) = set.join_next().await {
-            asked += 1;
-            if let Ok((i, Ok(items))) = joined {
-                answered += 1;
-                slots[i] = Some(items);
-            }
-        }
-        // A partial union must not be PINNED as the complete one — that quietly turned "Trending
-        // Everywhere" into one service's chart for 6h plus an hour of CDN, with /health green.
-        // But refusing it outright was worse: nothing was cached, so one persistently broken
-        // provider re-fanned all seven on every single request (measured 70 calls where 7 would do)
-        // and the row was dead for as long as that provider was. Serve it, don't trust it: the
-        // caller keeps any better stale copy, and otherwise publishes this uncached and not-fresh.
-        let lists: Vec<Vec<TrendingItem>> = slots.into_iter().flatten().collect();
-        if lists.is_empty() {
-            return None;
-        }
-        if answered < asked {
-            crate::util::log_throttled!("aggregate for {country}: {answered}/{asked} providers answered");
-        }
-        Some(Aggregate { items: aggregate_inverse_rank(&lists), complete: answered == asked })
+/// A block's cache key: block 0 is the row's own key, which the refresher keeps fresh.
+fn block_key(key: &str, block: u32) -> String {
+    if block == 0 {
+        key.to_owned()
+    } else {
+        format!("{key}@{block}")
     }
 }
 
-/// Dedupe by IMDb id and score by Σ 1/(rank+1) across lists, so a title trending on several services
+/// How many titles a rendered body holds.
+fn metas_len(body: &str) -> usize {
+    serde_json::from_str::<serde_json::Value>(body)
+        .ok()
+        .and_then(|v| v["metas"].as_array().map(Vec::len))
+        .unwrap_or(0)
+}
+
+/// `lead`, then what `rest` holds that the lead doesn't, and whether TMDB lists more. `rest` is a follower's
+/// (items, every page answered, more listed); `None` when nothing follows, which leaves the lead as the row.
+///
+/// A partial follower is served but never pinned: the caller keeps a better stale copy, and otherwise publishes it
+/// uncached and not fresh, so the next request asks again. Nothing at all — no lead, and a follower that failed — is a
+/// refresh that produced nothing.
+fn followed(
+    lead: Vec<TrendingItem>,
+    rest: Option<(Vec<TrendingItem>, bool, bool)>,
+) -> (Option<Aggregate>, bool) {
+    match rest {
+        None => (Some(Aggregate { items: lead, complete: true }), false),
+        Some((items, false, _)) if items.is_empty() && lead.is_empty() => (None, false),
+        Some((items, complete, more)) => (Some(Aggregate { items: led_by(lead, items), complete }), more),
+    }
+}
+
+/// Dedupe by IMDb id and score by Σ 1/(rank+1) across lists, so a title charting on several services
 /// outranks one that's #1 on a single service. Deterministic (imdb tiebreak). Top 100.
 pub fn aggregate_inverse_rank(lists: &[Vec<TrendingItem>]) -> Vec<TrendingItem> {
     use std::collections::HashMap;
@@ -873,16 +1069,20 @@ pub fn aggregate_inverse_rank(lists: &[Vec<TrendingItem>]) -> Vec<TrendingItem> 
                 rank: i,
                 year: r.year,
                 at: r.at,
+                poster: r.poster.clone(),
             }
         })
         .collect()
 }
 
-/// `lead`, then what `rest` holds that `lead` doesn't, ranked afresh.
+/// `lead`, then what `rest` holds that `lead` doesn't — by IMDb id, or by TMDB id, since a TMDB list names a
+/// title the store doesn't know as `tmdb:<id>` — ranked afresh.
 fn led_by(lead: Vec<TrendingItem>, rest: Vec<TrendingItem>) -> Vec<TrendingItem> {
     let mut items = lead;
     for item in rest {
-        if !items.iter().any(|held| held.imdb == item.imdb) {
+        let held =
+            |h: &TrendingItem| h.imdb == item.imdb || (h.moviedb.is_some() && h.moviedb == item.moviedb);
+        if !items.iter().any(held) {
             items.push(item);
         }
     }
@@ -895,9 +1095,9 @@ fn led_by(lead: Vec<TrendingItem>, rest: Vec<TrendingItem>) -> Vec<TrendingItem>
 /// `body` from `skip` on, as Stremio pages a catalog.
 ///
 /// A row that ignored `skip` answered its whole first page to every ask, so a client paging on scroll was
-/// handed the titles it already had, over and over, with nothing to say the row had ended. The charts
-/// upstream are about a hundred long, so past that this answers an empty page — which is exactly what tells
-/// a client there is no more. A body that will not parse is served as it is: paging is not worth an error.
+/// handed the titles it already had, over and over, with nothing to say the row had ended. `metas_page` reads a
+/// row as deep as `skip` needs; past its end this answers an empty page — which is exactly what tells a client
+/// there is no more. A body that will not parse is served as it is: paging is not worth an error.
 pub fn page_of(body: &str, skip: usize) -> String {
     if skip == 0 {
         return body.to_owned();
@@ -923,9 +1123,10 @@ fn poster_path(
 }
 
 /// Render items as Stremio catalog metas. `id` is the IMDb id (a plain Stremio client + Cinemeta resolve
-/// the detail page from it); `imdb_id` + `moviedb_id` are the extra keys the Den app maps rows through
-/// (it bridges everything via TMDB — an item without `moviedb_id` won't render there). Poster is
-/// metahub-by-IMDb (Cinemeta's own source), so no TMDB fetch is needed to draw the grid.
+/// the detail page from it), or `tmdb:<id>` for a title known only by its TMDB id, which atlas's own meta
+/// answers; `imdb_id` + `moviedb_id` are the extra keys the Den app maps rows through (it bridges everything
+/// via TMDB — an item without `moviedb_id` won't render there). Poster is metahub-by-IMDb (Cinemeta's own
+/// source), or TMDB's image of the poster path a TMDB list gave.
 ///
 /// A title listed a second time under another IMDb id with the same TMDB id is dropped, the first (higher
 /// ranked) row kept. The sources dedupe by IMDb id, but JustWatch can carry one show under two IMDb ids
@@ -941,20 +1142,23 @@ pub fn render_metas(items: &[TrendingItem], stremio_type: &str, posters: Option<
         .iter()
         .filter(|it| it.moviedb.is_none_or(|tmdb| listed.insert(tmdb)))
         .map(|it| {
-            let mut m = serde_json::json!({
-                "id": it.imdb,
-                "imdb_id": it.imdb,
-                "type": stremio_type,
-                "name": it.title,
-                "poster": format!("https://images.metahub.space/poster/medium/{}/img", it.imdb),
-            });
+            let mut m = serde_json::json!({ "id": it.imdb, "type": stremio_type, "name": it.title });
+            // TMDB's own path for the same title: the dataset's, else the one the TMDB list gave.
+            let path = poster_path(posters, media_type, it.moviedb).or(it.poster.as_deref());
+            if it.imdb.starts_with("tt") {
+                m["imdb_id"] = serde_json::json!(it.imdb);
+                // Metahub stays the art beside `posterPath`: the dataset carries most films but a minority of
+                // series, and a client prefers `posterPath` and falls back to this.
+                m["poster"] =
+                    serde_json::json!(format!("https://images.metahub.space/poster/medium/{}/img", it.imdb));
+            } else if let Some(path) = path {
+                // A title atlas knows only by its TMDB id (`tmdb:<id>`) has no metahub art.
+                m["poster"] = serde_json::json!(format!("https://image.tmdb.org/t/p/w342{path}"));
+            }
             if let Some(tmdb) = it.moviedb {
                 m["moviedb_id"] = serde_json::json!(tmdb);
             }
-            // TMDB's own path for the same title, where the dataset holds one. `poster` above is left exactly
-            // as it was: the sidecar carries most films but a minority of series, so metahub stays the only
-            // art for the rest, and a client prefers this and falls back to that.
-            if let Some(path) = poster_path(posters, media_type, it.moviedb) {
+            if let Some(path) = path {
                 m["posterPath"] = serde_json::json!(path);
             }
             // Original release year → the card year (Stremio `releaseInfo`; the app reads its first 4 digits).
@@ -962,8 +1166,8 @@ pub fn render_metas(items: &[TrendingItem], stremio_type: &str, posters: Option<
                 m["releaseInfo"] = serde_json::json!(year.to_string());
             }
             // When it arrives on the service, or leaves it — Unix seconds, and only the leaving and coming
-            // charts carry one. JustWatch is the only source for it: TMDB has no arrival date at all, so
-            // without this a "Coming soon" card can say nothing more precise than "soon".
+            // charts carry one. Movie of the Night is the only source for it: TMDB has no arrival date at all,
+            // so without this a "Coming soon" card can say nothing more precise than "soon".
             if let Some(at) = it.at {
                 m["denAt"] = serde_json::json!(at);
             }
@@ -976,9 +1180,12 @@ pub fn render_metas(items: &[TrendingItem], stremio_type: &str, posters: Option<
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tmdbrows::fake::{listed, Fake as Tmdb};
+    use crate::tmdbrows::Listed;
     use async_trait::async_trait;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
+    use tokio::task::JoinSet;
 
     #[test]
     fn a_kept_list_leads_a_row_and_justwatch_follows_without_repeats() {
@@ -999,7 +1206,13 @@ mod tests {
             rank,
             year: None,
             at: None,
+            poster: None,
         }
+    }
+
+    /// A catalog whose New rows follow the additions with JustWatch's, the one row that still asks it.
+    fn jw_state(source: Arc<dyn TrendingSource>, ttl: Duration) -> CatalogState {
+        CatalogState::new(source, ttl).with_justwatch_new_rows(true)
     }
 
     struct Fake {
@@ -1083,7 +1296,7 @@ mod tests {
     }
 
     fn state(data: Vec<TrendingItem>, ttl: Duration, fail_after: usize) -> CatalogState {
-        CatalogState::new(Arc::new(fake(data, fail_after, false)), ttl)
+        jw_state(Arc::new(fake(data, fail_after, false)), ttl)
     }
 
     fn fake(data: Vec<TrendingItem>, fail_after: usize, no_packages: bool) -> Fake {
@@ -1106,7 +1319,7 @@ mod tests {
     #[tokio::test]
     async fn renders_provider_row() {
         let s = state(vec![item("tt1", "A", 0)], Duration::from_secs(3600), usize::MAX);
-        let r = s.metas_json("jw-nfx", "movie", "US", selected_providers()).await.unwrap();
+        let r = s.metas_json("jw-nfx-new", "movie", "US", selected_providers()).await.unwrap();
         assert!(r.fresh);
         assert!(r.body.contains(r#""id":"tt1""#));
         assert!(r.body.contains(r#""imdb_id":"tt1""#));
@@ -1181,13 +1394,13 @@ mod tests {
     async fn unknown_id_or_type_is_none() {
         let s = state(vec![], Duration::from_secs(3600), usize::MAX);
         assert!(s.metas_json("bogus", "movie", "US", selected_providers()).await.is_none());
-        assert!(s.metas_json("jw-nfx", "audiobook", "US", selected_providers()).await.is_none());
+        assert!(s.metas_json("jw-nfx-new", "audiobook", "US", selected_providers()).await.is_none());
     }
 
     #[tokio::test]
     async fn source_failure_degrades_to_empty_and_not_fresh() {
         let s = state(vec![item("tt1", "A", 0)], Duration::from_secs(3600), 0); // fail immediately
-        let r = s.metas_json("jw-nfx", "movie", "US", selected_providers()).await.unwrap();
+        let r = s.metas_json("jw-nfx-new", "movie", "US", selected_providers()).await.unwrap();
         assert_eq!(r.body, r#"{"metas":[]}"#);
         assert!(!r.fresh, "empty degradation must be marked not-fresh for a short HTTP TTL");
     }
@@ -1197,9 +1410,9 @@ mod tests {
         // ttl=0 → the first put is immediately stale, so the 2nd call refreshes and (source now failing)
         // must return the stale last-good rows rather than going empty.
         let s = state(vec![item("tt1", "A", 0)], Duration::ZERO, 1); // Ok once, then Err
-        let first = s.metas_json("jw-nfx", "movie", "US", selected_providers()).await.unwrap();
+        let first = s.metas_json("jw-nfx-new", "movie", "US", selected_providers()).await.unwrap();
         assert!(first.body.contains(r#""id":"tt1""#));
-        let second = s.metas_json("jw-nfx", "movie", "US", selected_providers()).await.unwrap();
+        let second = s.metas_json("jw-nfx-new", "movie", "US", selected_providers()).await.unwrap();
         assert_eq!(second.body, first.body, "stale value served when refresh fails");
         assert!(!second.fresh, "stale-served body must be marked not-fresh");
     }
@@ -1209,12 +1422,12 @@ mod tests {
     #[tokio::test]
     async fn an_expired_row_is_served_at_once_and_refreshed_behind_it() {
         let source = Arc::new(fake(vec![item("tt1", "A", 0)], usize::MAX, false));
-        let s = CatalogState::new(source.clone(), Duration::ZERO);
+        let s = jw_state(source.clone(), Duration::ZERO);
         assert_eq!(s.refresh_due().await, 0, "nothing asked for, nothing to refresh");
-        let first = s.metas_json("jw-nfx", "movie", "US", selected_providers()).await.unwrap();
+        let first = s.metas_json("jw-nfx-new", "movie", "US", selected_providers()).await.unwrap();
         assert!(first.fresh);
         let asked = source.calls.load(Ordering::SeqCst);
-        let again = s.metas_json("jw-nfx", "movie", "US", selected_providers()).await.unwrap();
+        let again = s.metas_json("jw-nfx-new", "movie", "US", selected_providers()).await.unwrap();
         assert!(again.stale && again.body == first.body, "the kept row is served while it is refreshed");
         assert_eq!(source.calls.load(Ordering::SeqCst), asked, "an expired row waited on JustWatch");
         assert_eq!(s.refresh_due().await, 1);
@@ -1310,13 +1523,13 @@ mod tests {
             dwell: false,
             dwell_ms: 30,
         });
-        let s = CatalogState::new(fake.clone(), Duration::from_secs(60));
+        let s = jw_state(fake.clone(), Duration::from_secs(60));
         // SkyShowtime (1773) isn't in the stub's country list — the row is absent, not empty-but-present,
         // and no upstream call is made for it.
-        assert!(s.metas_json("jw-sst", "movie", "UY", selected_providers()).await.is_none());
+        assert!(s.metas_json("jw-sst-new", "movie", "UY", selected_providers()).await.is_none());
         assert_eq!(fake.calls.load(Ordering::SeqCst), 0);
         // Paramount+ (531) is, so it resolves and fetches.
-        assert!(s.metas_json("jw-pmp", "movie", "UY", selected_providers()).await.is_some());
+        assert!(s.metas_json("jw-pmp-new", "movie", "UY", selected_providers()).await.is_some());
         assert_eq!(fake.calls.load(Ordering::SeqCst), 1);
     }
 
@@ -1327,6 +1540,27 @@ mod tests {
         assert_eq!(resolve_catalog("jw-nfx-new", ps).map(|(p, n)| (p.code, n)), Some(("nfx", true)));
         assert!(resolve_catalog("jw-bogus", ps).is_none());
         assert!(resolve_catalog("jw-bogus-new", ps).is_none());
+    }
+
+    /// JustWatch is asked for the New rows only, and only when they are on: Popular and Trending Everywhere never
+    /// reach it, not even for the country's package list.
+    #[tokio::test]
+    async fn justwatch_is_asked_for_new_rows_only_and_only_when_on() {
+        let source = Arc::new(fake(vec![item("tt1", "A", 0)], usize::MAX, false));
+        let on = jw_state(source.clone(), Duration::from_secs(60));
+        let _ = on.metas_json("jw-nfx", "movie", "US", selected_providers()).await;
+        let _ = on.metas_json(TRENDING_ID, "series", "US", selected_providers()).await;
+        assert_eq!(source.calls.load(Ordering::SeqCst), 0, "a Popular or Trending row asked JustWatch");
+        assert_eq!(source.package_calls.load(Ordering::SeqCst), 0, "a packages lookup no New row needed");
+
+        let off = CatalogState::new(source.clone(), Duration::from_secs(60));
+        let r = off.metas_json("jw-nfx-new", "movie", "US", selected_providers()).await.unwrap();
+        assert_eq!(source.new_calls.load(Ordering::SeqCst), 0, "JUSTWATCH_NEW_ROWS is off by default");
+        assert_eq!(source.package_calls.load(Ordering::SeqCst), 0);
+        assert!(!r.body.contains("tt1"), "{}", r.body);
+
+        let _ = on.metas_json("jw-nfx-new", "movie", "US", selected_providers()).await;
+        assert_eq!(source.new_calls.load(Ordering::SeqCst), 1, "with it on, the New row reads JustWatch");
     }
 
     #[tokio::test]
@@ -1346,7 +1580,7 @@ mod tests {
             dwell: false,
             dwell_ms: 30,
         });
-        let s = CatalogState::new(fake.clone(), Duration::from_secs(60));
+        let s = jw_state(fake.clone(), Duration::from_secs(60));
         // The arrivals row must not silently serve the Popular chart — that would look plausible and be wrong.
         let r = s.metas_json("jw-nfx-new", "movie", "US", selected_providers()).await;
         assert!(r.is_some());
@@ -1423,8 +1657,8 @@ mod tests {
     #[tokio::test]
     async fn an_unresolvable_provider_is_never_guessed() {
         let fake = Arc::new(fake(vec![item("tt1", "A", 0)], usize::MAX, true));
-        let s = CatalogState::new(fake.clone(), Duration::from_secs(60));
-        let r = s.metas_json("jw-nfx", "movie", "US", selected_providers()).await;
+        let s = jw_state(fake.clone(), Duration::from_secs(60));
+        let r = s.metas_json("jw-nfx-new", "movie", "US", selected_providers()).await;
 
         // Never a guessed code: JustWatch does not reject one it doesn't know, it returns the
         // country's whole chart, so a guess publishes everything under one service's name.
@@ -1442,58 +1676,141 @@ mod tests {
     async fn a_service_the_country_lacks_still_has_no_row() {
         let s = state(vec![item("tt1", "A", 0)], Duration::from_secs(60), usize::MAX);
         // SkyShowtime (1773) isn't in the stub's package list, which IS resolvable.
-        assert!(s.metas_json("jw-sst", "movie", "UY", selected_providers()).await.is_none());
+        assert!(s.metas_json("jw-sst-new", "movie", "UY", selected_providers()).await.is_none());
     }
 
-    /// The package list is fetched once per aggregate, not once per provider. A failing lookup is
-    /// deliberately not cached, so awaiting it per provider cost a full upstream timeout each,
-    /// serially — ~64s for the default seven, inside one request with no server-side deadline.
+    /// A catalog with TMDB's lists behind its rows, and a JustWatch that fails everything, so a row that still
+    /// reached it would show.
+    fn tmdb_state(rows: Arc<Tmdb>, ttl: Duration) -> CatalogState {
+        CatalogState::new(Arc::new(fake(Vec::new(), 0, true)), ttl).with_tmdb(rows)
+    }
+
+    fn show(tmdb: u32, imdb: &str) -> motn::Show {
+        motn::Show {
+            series: false,
+            tmdb,
+            imdb: Some(imdb.into()),
+            title: format!("Kept {tmdb}"),
+            year: None,
+            rating: None,
+            at: None,
+        }
+    }
+
+    fn ids(body: &str) -> Vec<String> {
+        let v: serde_json::Value = serde_json::from_str(body).unwrap();
+        v["metas"].as_array().unwrap().iter().map(|m| m["id"].as_str().unwrap().to_owned()).collect()
+    }
+
+    fn provider(code: &str) -> &'static Provider {
+        provider_by_code(code).unwrap()
+    }
+
+    /// "Popular on <service>" is the service's own Top 10, then TMDB's most popular titles streaming on it in the
+    /// country with a subscription, less what the Top 10 holds, with TMDB's posters.
     #[tokio::test]
-    async fn the_aggregate_resolves_packages_once() {
-        let fake = Arc::new(fake(vec![item("tt1", "A", 0)], usize::MAX, true));
-        let s = CatalogState::new(fake.clone(), Duration::from_secs(60));
-        let _ = s.metas_json(TRENDING_ID, "movie", "US", selected_providers()).await;
-        assert_eq!(
-            fake.package_calls.load(Ordering::SeqCst),
-            1,
-            "one failing package lookup per provider, serially, is a per-request timeout multiplier"
+    async fn a_popular_row_is_the_top_10_then_tmdbs_popular_titles_on_the_service() {
+        let rows = Arc::new(Tmdb {
+            popular: vec![vec![listed(7, "Seven"), listed(1, "One again")], vec![listed(9, "Nine")]],
+            ..Tmdb::default()
+        });
+        let motn = Motn::new(None, None);
+        motn.keep_for_test(provider("atp"), "UY", vec![show(1, "tt1")], Vec::new());
+        let s = tmdb_state(rows.clone(), Duration::from_secs(3600)).with_motn(Arc::new(motn));
+        let r = s.metas_json("jw-atp", "movie", "UY", selected_providers()).await.unwrap();
+        assert!(r.fresh);
+        assert_eq!(ids(&r.body), ["tt1", "tmdb:7", "tmdb:9"]);
+        assert!(r.body.contains(r#""poster":"https://image.tmdb.org/t/p/w342/7.jpg""#), "{}", r.body);
+        let asked = rows.asked();
+        assert_eq!(asked.len(), 2, "TMDB lists two pages: {asked:?}");
+        assert!(
+            asked[0].contains(
+                "watch_region=UY&with_watch_providers=350%7C2552&with_watch_monetization_types=flatrate\
+                 &sort_by=popularity.desc"
+            ),
+            "{asked:?}"
         );
     }
 
-    /// A partial union must not be PINNED as the complete one — that turned "Trending Everywhere"
-    /// into one service's chart for 6h plus an hour of CDN with /health green. But refusing it
-    /// outright cached nothing, so one persistently broken provider re-fanned all seven on every
-    /// request (70 calls where 7 would do) and the row stayed dead for as long as it was.
+    /// A row pages on with `skip` as deep as TMDB lists the service: each block reads TMDB's next pages, a page
+    /// already read is not asked again, and past TMDB's last page the row ends.
+    #[tokio::test]
+    async fn a_popular_row_pages_as_deep_as_tmdb_lists_it() {
+        let pages: Vec<Vec<Listed>> =
+            (1..=12).map(|p| (0..20).map(|i| listed(p * 100 + i, "T")).collect()).collect();
+        let rows = Arc::new(Tmdb { popular: pages, ..Tmdb::default() });
+        let s = tmdb_state(rows.clone(), Duration::from_secs(3600));
+        let page = |skip: usize| {
+            let s = &s;
+            async move {
+                let r = s.metas_page("jw-nfx", "movie", "US", selected_providers(), skip).await.unwrap();
+                ids(&page_of(&r.body, skip))
+            }
+        };
+        let first = page(0).await;
+        assert_eq!((first.len(), first[0].as_str()), (100, "tmdb:100"));
+        let second = page(100).await;
+        assert_eq!((second.len(), second[0].as_str()), (100, "tmdb:600"));
+        let third = page(200).await;
+        assert_eq!((third.len(), third[0].as_str()), (40, "tmdb:1100"));
+        assert!(page(240).await.is_empty(), "past TMDB's last page the row ends");
+        assert_eq!(rows.asked().len(), 12, "each of TMDB's pages is asked once: {:?}", rows.asked());
+    }
+
+    /// "Trending Everywhere" is the selected services' Top 10s ranked together, then TMDB's trending titles of the
+    /// week that stream on one of them in the country — a title streaming elsewhere, or only to rent, is left out.
+    #[tokio::test]
+    async fn trending_everywhere_is_the_top_10s_then_what_trends_on_the_services_here() {
+        let offers = |country: &str, id: i64| HashMap::from([(country.to_owned(), vec![id])]);
+        let rows = Arc::new(Tmdb {
+            trending: vec![vec![listed(5, "Here"), listed(6, "Finland only"), listed(1, "Charting")]],
+            offers: HashMap::from([(5, offers("UY", 337)), (6, offers("FI", 8)), (1, offers("UY", 8))]),
+            ..Tmdb::default()
+        });
+        let motn = Motn::new(None, None);
+        motn.keep_for_test(provider("nfx"), "UY", vec![show(1, "tt1"), show(2, "tt2")], Vec::new());
+        motn.keep_for_test(provider("dnp"), "UY", vec![show(2, "tt2")], Vec::new());
+        let s = tmdb_state(rows.clone(), Duration::from_secs(3600)).with_motn(Arc::new(motn));
+        let r = s.metas_json(TRENDING_ID, "movie", "UY", &[provider("nfx"), provider("dnp")]).await.unwrap();
+        assert!(r.fresh);
+        assert_eq!(ids(&r.body), ["tt2", "tt1", "tmdb:5"], "a title charting on both services leads");
+    }
+
+    /// A partial union must not be PINNED as the complete one — that turned "Trending Everywhere" into a stub for
+    /// 6h plus an hour of CDN with /health green. It is served (better than an empty row) but not cached.
     #[tokio::test]
     async fn a_partial_union_is_served_but_never_pinned() {
-        let mut f = fake(vec![item("tt1", "A", 0)], usize::MAX, false);
-        f.popular_ok_first_only = true;
-        let fake = Arc::new(f);
-        let s = CatalogState::new(fake.clone(), Duration::from_secs(3600));
-
+        let rows = Arc::new(Tmdb {
+            trending: vec![vec![listed(5, "Here"), listed(6, "Unknown")]],
+            offers: HashMap::from([(5, HashMap::from([("US".to_owned(), vec![8])]))]),
+            fail_offers: [6].into(),
+            ..Tmdb::default()
+        });
+        let s = tmdb_state(rows, Duration::from_secs(3600));
         let r = s
             .metas_json(TRENDING_ID, "movie", "US", selected_providers())
             .await
             .expect("a partial union still beats an empty row");
         assert!(!r.fresh, "a partial union was published as the complete one");
-        assert!(!s.fresh(), "/health stayed green while providers failed");
-        // The BODY, not just the flags: asserting is_some()/!fresh/cache_len alone passed even when
-        // the "served" partial was an empty list — which is the thing the name promises it is not.
-        assert!(r.body.contains("tt1"), "a partial union was served as an empty row: {}", r.body);
-        // Not cached: the next request must re-check rather than serve a pinned partial.
+        assert!(!s.fresh(), "/health stayed green while a lookup failed");
+        assert!(r.body.contains("tmdb:5"), "a partial union was served as an empty row: {}", r.body);
         assert_eq!(s.cache_len(), 0, "a partial union was pinned in the cache");
     }
 
     /// ...and a complete union still caches, so a healthy row costs one fan-out, not one per request.
     #[tokio::test]
     async fn a_complete_union_is_cached() {
-        let fake = Arc::new(fake(vec![item("tt1", "A", 0)], usize::MAX, false));
-        let s = CatalogState::new(fake.clone(), Duration::from_secs(3600));
+        let rows = Arc::new(Tmdb {
+            trending: vec![vec![listed(5, "Here")]],
+            offers: HashMap::from([(5, HashMap::from([("US".to_owned(), vec![8])]))]),
+            ..Tmdb::default()
+        });
+        let s = tmdb_state(rows.clone(), Duration::from_secs(3600));
         let r = s.metas_json(TRENDING_ID, "movie", "US", selected_providers()).await.unwrap();
-        assert!(r.fresh);
-        let after = fake.calls.load(Ordering::SeqCst);
+        assert!(r.fresh && r.body.contains("tmdb:5"), "{}", r.body);
+        let after = rows.asked().len();
         let _ = s.metas_json(TRENDING_ID, "movie", "US", selected_providers()).await;
-        assert_eq!(fake.calls.load(Ordering::SeqCst), after, "a healthy row re-fanned out");
+        assert_eq!(rows.asked().len(), after, "a healthy row re-fanned out");
     }
 
     /// The health flag is what /health reports (ADDON-02), and it is a different field from the
@@ -1501,12 +1818,47 @@ mod tests {
     /// the whole suite still passed.
     #[tokio::test]
     async fn a_failed_refresh_clears_the_health_flag() {
-        let fake = Arc::new(fake(vec![item("tt1", "A", 0)], 0, false)); // fails from the first call
-        let s = CatalogState::new(fake.clone(), Duration::from_secs(3600));
+        let rows = Arc::new(Tmdb { popular: vec![vec![listed(5, "Here")]], ..Tmdb::default() });
+        rows.fail.store(true, Ordering::SeqCst);
+        let s = tmdb_state(rows, Duration::from_secs(3600));
         assert!(s.fresh(), "starts optimistic");
 
-        let _ = s.metas_json(TRENDING_ID, "movie", "US", selected_providers()).await;
+        let _ = s.metas_json("jw-nfx", "movie", "US", selected_providers()).await;
         assert!(!s.fresh(), "an upstream failure left /health reporting ok");
+    }
+
+    /// With `JUSTWATCH_NEW_ROWS` off, "New on <service>" is what was added to it — and when nothing fresh was, the
+    /// service's recent releases from TMDB, released by today. JustWatch is asked nothing either way.
+    #[tokio::test]
+    async fn a_new_row_is_the_additions_else_the_services_recent_releases() {
+        let rows = Arc::new(Tmdb { recent: vec![vec![listed(30, "Released")]], ..Tmdb::default() });
+        let motn = Motn::new(None, None);
+        motn.keep_for_test(provider("nfx"), "UY", Vec::new(), vec![show(20, "tt20")]);
+        motn.keep_for_test(provider("dnp"), "UY", Vec::new(), Vec::new());
+        let justwatch = Arc::new(fake(vec![item("tt1", "A", 0)], usize::MAX, false));
+        let s = CatalogState::new(justwatch.clone(), Duration::from_secs(3600))
+            .with_tmdb(rows.clone())
+            .with_motn(Arc::new(motn));
+
+        let added = s.metas_json("jw-nfx-new", "movie", "UY", selected_providers()).await.unwrap();
+        assert_eq!(ids(&added.body), ["tt20"]);
+        assert!(rows.asked().is_empty(), "fresh additions are the whole row: {:?}", rows.asked());
+
+        let recent = s.metas_json("jw-dnp-new", "movie", "UY", selected_providers()).await.unwrap();
+        assert_eq!(ids(&recent.body), ["tmdb:30"]);
+        let today = crate::tmdb::civil((crate::tmdb::now_secs() / 86_400) as i64);
+        let asked = rows.asked();
+        assert!(
+            asked[0].contains("with_watch_providers=337&")
+                && asked[0].ends_with(&format!(
+                    "&sort_by=primary_release_date.desc&primary_release_date.lte={today}"
+                )),
+            "{asked:?}"
+        );
+        assert_eq!(
+            justwatch.calls.load(Ordering::SeqCst) + justwatch.package_calls.load(Ordering::SeqCst),
+            0
+        );
     }
 
     /// An empty package list is a transient or a schema change, not a market that carries nothing —
@@ -1518,16 +1870,16 @@ mod tests {
         let mut f = fake(vec![item("tt1", "A", 0)], usize::MAX, false);
         f.empty_packages = std::sync::atomic::AtomicBool::new(true);
         let fake = Arc::new(f);
-        let s = CatalogState::new(fake.clone(), Duration::from_secs(3600));
+        let s = jw_state(fake.clone(), Duration::from_secs(3600));
 
         // During the blip the row degrades rather than 404ing a catalog the manifest advertises.
-        let r = s.metas_json("jw-nfx", "movie", "US", selected_providers()).await;
+        let r = s.metas_json("jw-nfx-new", "movie", "US", selected_providers()).await;
         assert!(r.is_some_and(|r| !r.fresh), "an unusable package answer 404'd an advertised row");
 
         // Upstream recovers — and the next request must actually recover with it.
         fake.empty_packages.store(false, Ordering::SeqCst);
         let r = s
-            .metas_json("jw-nfx", "movie", "US", selected_providers())
+            .metas_json("jw-nfx-new", "movie", "US", selected_providers())
             .await
             .expect("the row must come back");
         assert!(r.fresh, "the empty answer was pinned; the country stayed dead after recovery");
@@ -1544,7 +1896,7 @@ mod tests {
         let mut f = fake(vec![item("tt1", "A", 0)], usize::MAX, false);
         f.dwell = true;
         let fake = Arc::new(f);
-        let s = Arc::new(CatalogState::new(fake.clone(), Duration::from_secs(3600)));
+        let s = Arc::new(jw_state(fake.clone(), Duration::from_secs(3600)));
 
         // Distinct countries ⇒ distinct keys ⇒ no coalescing, exactly the attacker's shape.
         let mut set = JoinSet::new();
@@ -1552,7 +1904,7 @@ mod tests {
             let s = Arc::clone(&s);
             let country = format!("{}{}", (b'A' + (i / 26) as u8) as char, (b'A' + (i % 26) as u8) as char);
             set.spawn(async move {
-                let _ = s.metas_json(TRENDING_ID, "movie", &country, selected_providers()).await;
+                let _ = s.metas_json("jw-nfx-new", "movie", &country, selected_providers()).await;
             });
         }
         while set.join_next().await.is_some() {}
@@ -1573,7 +1925,7 @@ mod tests {
         let s = state(vec![item("tt1", "A", 0)], Duration::from_secs(3600), usize::MAX);
         for i in 0..40 {
             let country = format!("{}{}", (b'A' + (i / 26) as u8) as char, (b'A' + (i % 26) as u8) as char);
-            let _ = s.metas_json("jw-nfx", "movie", &country, selected_providers()).await;
+            let _ = s.metas_json("jw-nfx-new", "movie", &country, selected_providers()).await;
         }
         assert_eq!(s.inflight_len(), 0, "{} single-flight gates outlived their requests", s.inflight_len());
         assert_eq!(s.cache_len(), 40, "the rows themselves should still be cached");
@@ -1593,12 +1945,12 @@ mod tests {
         f.dwell = true;
         f.dwell_ms = 300;
         let fake = Arc::new(f);
-        let s = Arc::new(CatalogState::new(fake.clone(), Duration::from_secs(3600)));
+        let s = Arc::new(jw_state(fake.clone(), Duration::from_secs(3600)));
 
         let mut set = JoinSet::new();
         for _ in 0..3 {
             let s = Arc::clone(&s);
-            set.spawn(async move { s.metas_json("jw-nfx", "movie", "US", selected_providers()).await });
+            set.spawn(async move { s.metas_json("jw-nfx-new", "movie", "US", selected_providers()).await });
         }
 
         // Past the FIRST request's completion, so a sweep has run, but well inside the second — two
@@ -1623,12 +1975,12 @@ mod tests {
         f.dwell = true;
         f.dwell_ms = 200;
         let fake = Arc::new(f);
-        let s = Arc::new(CatalogState::new(fake.clone(), Duration::from_secs(3600)));
+        let s = Arc::new(jw_state(fake.clone(), Duration::from_secs(3600)));
 
         let mut set = JoinSet::new();
         for _ in 0..8 {
             let s = Arc::clone(&s);
-            set.spawn(async move { s.metas_json("jw-nfx", "movie", "US", selected_providers()).await });
+            set.spawn(async move { s.metas_json("jw-nfx-new", "movie", "US", selected_providers()).await });
         }
         while set.join_next().await.is_some() {}
 
@@ -1643,9 +1995,9 @@ mod tests {
     async fn an_unreachable_country_is_not_re_asked_every_request() {
         // `no_packages` makes the packages lookup return Err — "could not ask", the expensive case.
         let f = Arc::new(fake(vec![item("tt1", "A", 0)], usize::MAX, true));
-        let s = CatalogState::new(f.clone(), Duration::from_secs(3600));
+        let s = jw_state(f.clone(), Duration::from_secs(3600));
         for _ in 0..10 {
-            assert!(s.metas_json("jw-nfx", "movie", "ZZ", selected_providers()).await.is_some());
+            assert!(s.metas_json("jw-nfx-new", "movie", "ZZ", selected_providers()).await.is_some());
         }
         assert_eq!(
             f.package_calls.load(Ordering::SeqCst),
@@ -1686,8 +2038,8 @@ mod tests {
         // A break an hour old is inside a 6h cache and outside a 10-minute one. Same source, same
         // age; only the TTL differs, so nothing but the TTL comparison can produce both answers.
         let hour = Duration::from_secs(3600);
-        assert!(CatalogState::new(Arc::new(Aged(hour)), Duration::from_secs(6 * 3600)).schema_suspect());
-        assert!(!CatalogState::new(Arc::new(Aged(hour)), Duration::from_secs(600)).schema_suspect());
+        assert!(jw_state(Arc::new(Aged(hour)), Duration::from_secs(6 * 3600)).schema_suspect());
+        assert!(!jw_state(Arc::new(Aged(hour)), Duration::from_secs(600)).schema_suspect());
 
         // Never seen is never suspect, whatever the TTL.
         struct Clean;
@@ -1709,7 +2061,7 @@ mod tests {
                 Err(())
             }
         }
-        assert!(!CatalogState::new(Arc::new(Clean), Duration::from_secs(6 * 3600)).schema_suspect());
+        assert!(!jw_state(Arc::new(Clean), Duration::from_secs(6 * 3600)).schema_suspect());
     }
 
     /// The backoff must EXPIRE. Blocking a country until restart is the exact failure the empty-list
@@ -1718,12 +2070,12 @@ mod tests {
     #[tokio::test]
     async fn a_backed_off_country_is_retried_once_the_window_passes() {
         let f = Arc::new(fake(vec![item("tt1", "A", 0)], usize::MAX, true));
-        let s = CatalogState::new(f.clone(), Duration::from_secs(3600));
-        let _ = s.metas_json("jw-nfx", "movie", "ZZ", selected_providers()).await;
+        let s = jw_state(f.clone(), Duration::from_secs(3600));
+        let _ = s.metas_json("jw-nfx-new", "movie", "ZZ", selected_providers()).await;
         assert_eq!(f.package_calls.load(Ordering::SeqCst), 1);
 
         // Blocked while the window holds.
-        let _ = s.metas_json("jw-nfx", "movie", "ZZ", selected_providers()).await;
+        let _ = s.metas_json("jw-nfx-new", "movie", "ZZ", selected_providers()).await;
         assert_eq!(f.package_calls.load(Ordering::SeqCst), 1, "the window is not blocking at all");
 
         // Age the record past the window rather than sleeping a minute.
@@ -1731,7 +2083,7 @@ mod tests {
             .lock()
             .unwrap()
             .insert("ZZ".to_owned(), Instant::now() - FAILED_PACKAGES_TTL - Duration::from_secs(1));
-        let _ = s.metas_json("jw-nfx", "movie", "ZZ", selected_providers()).await;
+        let _ = s.metas_json("jw-nfx-new", "movie", "ZZ", selected_providers()).await;
         assert_eq!(
             f.package_calls.load(Ordering::SeqCst),
             2,
@@ -1744,8 +2096,8 @@ mod tests {
     #[tokio::test]
     async fn a_recovered_country_drops_its_failure_record() {
         let f = Arc::new(fake(vec![item("tt1", "A", 0)], usize::MAX, true));
-        let s = CatalogState::new(f.clone(), Duration::from_secs(3600));
-        let _ = s.metas_json("jw-nfx", "movie", "ZZ", selected_providers()).await;
+        let s = jw_state(f.clone(), Duration::from_secs(3600));
+        let _ = s.metas_json("jw-nfx-new", "movie", "ZZ", selected_providers()).await;
         assert_eq!(s.package_failures(), 1);
 
         // Upstream comes back, and the window is over.
@@ -1754,7 +2106,7 @@ mod tests {
             .lock()
             .unwrap()
             .insert("ZZ".to_owned(), Instant::now() - FAILED_PACKAGES_TTL - Duration::from_secs(1));
-        let _ = s.metas_json("jw-nfx", "movie", "ZZ", selected_providers()).await;
+        let _ = s.metas_json("jw-nfx-new", "movie", "ZZ", selected_providers()).await;
         assert_eq!(s.package_failures(), 0, "the failure record outlived the failure");
     }
 
@@ -1765,9 +2117,9 @@ mod tests {
     async fn an_empty_package_list_is_retried_immediately() {
         let f = Arc::new(fake(vec![item("tt1", "A", 0)], usize::MAX, false));
         f.empty_packages.store(true, Ordering::SeqCst);
-        let s = CatalogState::new(f.clone(), Duration::from_secs(3600));
+        let s = jw_state(f.clone(), Duration::from_secs(3600));
         for _ in 0..5 {
-            let _ = s.metas_json("jw-nfx", "movie", "US", selected_providers()).await;
+            let _ = s.metas_json("jw-nfx-new", "movie", "US", selected_providers()).await;
         }
         assert_eq!(f.package_calls.load(Ordering::SeqCst), 5, "an empty answer was backed off");
         assert_eq!(s.package_failures(), 0, "an empty answer must not enter the failure map");
@@ -1779,24 +2131,22 @@ mod tests {
     /// wave repeated the fan-out, keeping exactly the upstream pressure the cap exists to remove.
     #[tokio::test]
     async fn a_cold_burst_ends_up_complete_and_cached() {
-        let mut f = fake(vec![item("tt1", "A", 0)], usize::MAX, false);
-        // Sized so a shed WOULD fire. The point of this test is that reintroducing the 2s permit
-        // deadline fails it, and at 30ms the longest wait was 490ms — the shed could go back in
-        // verbatim and this passed. 24 requests x 4 resolvable providers x 300ms over 8 permits is
-        // ~3.6s of queued work, so the tail is comfortably past any deadline in that range.
-        f.dwell = true;
-        f.dwell_ms = 300;
-        let fake = Arc::new(f);
-        let s = Arc::new(CatalogState::new(fake.clone(), Duration::from_secs(3600)));
+        // Every answer takes 300ms, so 24 cold rows queue for seconds: no shed or deadline may cut them off.
+        let rows = Arc::new(Tmdb {
+            popular: vec![vec![listed(42, "A")]],
+            dwell: Duration::from_millis(300),
+            ..Tmdb::default()
+        });
+        let s = Arc::new(tmdb_state(rows, Duration::from_secs(3600)));
 
         let mut set = JoinSet::new();
         for i in 0..24 {
             let s = Arc::clone(&s);
             let country = format!("{}{}", (b'A' + (i / 26) as u8) as char, (b'A' + (i % 26) as u8) as char);
             set.spawn(async move {
-                s.metas_json(TRENDING_ID, "movie", &country, selected_providers())
+                s.metas_json("jw-nfx", "movie", &country, selected_providers())
                     .await
-                    .map(|r| (r.fresh, r.body.contains("tt1")))
+                    .map(|r| (r.fresh, r.body.contains("tmdb:42")))
             });
         }
         let mut fresh = 0;
@@ -1821,7 +2171,7 @@ mod tests {
         let mut f = fake(vec![item("tt1", "A", 0)], usize::MAX, false);
         f.dwell = true;
         let fake = Arc::new(f);
-        let s = Arc::new(CatalogState::new(fake.clone(), Duration::from_secs(3600)));
+        let s = Arc::new(jw_state(fake.clone(), Duration::from_secs(3600)));
 
         // Arrivals rows go through new_titles; package lookups through packages(). Both are tracked.
         let mut set = JoinSet::new();
@@ -1830,7 +2180,6 @@ mod tests {
             let country = format!("{}{}", (b'A' + (i / 26) as u8) as char, (b'A' + (i % 26) as u8) as char);
             set.spawn(async move {
                 let _ = s.metas_json("jw-nfx-new", "movie", &country, selected_providers()).await;
-                let _ = s.metas_json("jw-nfx", "movie", &country, selected_providers()).await;
             });
         }
         while set.join_next().await.is_some() {}

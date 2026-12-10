@@ -31,8 +31,11 @@ const DAY: i64 = 86_400;
 const REFRESH_AFTER: i64 = DAY;
 /// How long a kept list is still served while it can't be refreshed.
 const SERVE_FOR: i64 = 7 * DAY;
-/// How far back the first look at a market's additions goes.
+/// How far back the first look at a market's additions goes, and how far back a market that missed reads catches up.
 const FIRST_LOOK_BACK: i64 = 7 * DAY;
+/// How far back `/changes` reads past changes: the API refuses a `from` older than 31 days, so a snapshot started
+/// before this can never be finished.
+const API_LOOKBACK: i64 = 30 * DAY;
 /// How long an addition stays on its "New on" list.
 const KEEP_ADDED: i64 = 30 * DAY;
 /// Pages of additions one pass reads for a country, 25 changes each. A read the pages don't finish is picked up where
@@ -119,6 +122,9 @@ struct Kept {
     soon_wants_split: bool,
     /// Migration marker for the per-market additions cursor, likewise independent of the demand migration.
     added_coverage_split: bool,
+    /// Whether `changes` holds only reads asked for subscriptions (`<service>.subscription`). A read from before
+    /// asked for every streaming option, renting and buying included, and is dropped rather than resumed.
+    subscription_only: bool,
     /// In-progress `/changes` reads. Exact bounds, accumulated pages and cursor history are durable so a page limit
     /// or restart resumes the same snapshot rather than approximating progress with timestamps.
     changes: BTreeMap<String, ChangeProgress>,
@@ -236,6 +242,12 @@ impl Motn {
             }
             kept.added_coverage_split = true;
         }
+        if !kept.subscription_only {
+            // Every in-progress read was asked without the subscription filter: resuming one would page on through
+            // a country's rentals and purchases. Each starts again, filtered, on its next pass.
+            kept.changes.clear();
+            kept.subscription_only = true;
+        }
         for progress in kept.changes.values_mut() {
             if progress.blocked_until != 0 {
                 progress.quarantined = true;
@@ -290,6 +302,16 @@ impl Motn {
             kept.added_wanted.contains_key(&market),
             kept.soon_wanted.contains_key(&market),
         )
+    }
+
+    /// Keep a Top 10 and the additions read just now, as a pass would, for another module's tests.
+    #[cfg(test)]
+    pub(crate) fn keep_for_test(&self, provider: &Provider, country: &str, top: Vec<Show>, added: Vec<Show>) {
+        let market = market(provider, country).unwrap();
+        let mut kept = lock(&self.kept);
+        kept.top.insert(market.clone(), (now(), top));
+        kept.added_covered_until.insert(market.clone(), now());
+        kept.added.insert(market, added);
     }
 
     /// The service's Top 10 in the country, best first; `None` when none is kept, or the one kept is too old.
@@ -407,7 +429,17 @@ impl Motn {
                     if covered.is_some_and(|covered| covered >= until) {
                         continue;
                     }
-                    let from = covered.unwrap_or((now - FIRST_LOOK_BACK).min(until));
+                    // No further back than a first look: older additions are worth less than the budget they cost,
+                    // and the API reads no further back than a month at all.
+                    let from = covered.unwrap_or(now - FIRST_LOOK_BACK).max(now - FIRST_LOOK_BACK);
+                    if from >= until {
+                        // The whole gap is older than a first look: nothing in it is read, so the market simply
+                        // joins the country's read from here.
+                        let mut kept = lock(&self.kept);
+                        keep_added(&mut kept, std::slice::from_ref(&market), Vec::new(), now);
+                        kept.added_covered_until.insert(market, until);
+                        continue;
+                    }
                     let slot = format!("added-market:{market}");
                     if let Some(done) = self
                         .changes(ChangeRequest::new(
@@ -534,7 +566,14 @@ impl Motn {
                 catalogs: requested_catalogs.clone(),
                 ..ChangeProgress::default()
             });
-            if progress.quarantined && progress.catalogs != requested_catalogs {
+            // A snapshot the API can no longer be asked for is started again: past changes from further back than
+            // it reads, or a look ahead that now starts in the past.
+            let unaskable = if kind == "new" {
+                from.max(to) - progress.from > API_LOOKBACK
+            } else {
+                from - progress.from >= DAY
+            };
+            if unaskable || (progress.quarantined && progress.catalogs != requested_catalogs) {
                 *progress =
                     ChangeProgress { from, to, catalogs: requested_catalogs, ..ChangeProgress::default() };
             }
@@ -556,11 +595,15 @@ impl Motn {
                 let progress = kept.changes.get(&key)?;
                 (progress.from, progress.to, progress.catalogs.clone(), progress.cursor.clone())
             };
+            // Subscriptions only, asked as `<service>.subscription`: the rows want what a service streams, and a plain
+            // service id also lists every title to rent or buy on it — on Prime and Apple most of a country's changes,
+            // which once took weeks of the day's budget to page through for a single week of additions.
+            let subscriptions: Vec<String> = catalogs.iter().map(|c| format!("{c}.subscription")).collect();
             let mut query = vec![
                 ("country", country.to_ascii_lowercase()),
                 ("change_type", kind.to_owned()),
                 ("item_type", "show".to_owned()),
-                ("catalogs", catalogs.join(",")),
+                ("catalogs", subscriptions.join(",")),
                 ("from", query_from.to_string()),
                 ("to", query_to.to_string()),
             ];
@@ -755,6 +798,7 @@ pub fn trending(shows: &[Show], series: bool) -> Vec<TrendingItem> {
             year: s.year,
             // The one source here that knows a date: when this title lands on the service, or leaves it.
             at: s.at,
+            poster: None,
         })
         .collect()
 }
@@ -1266,14 +1310,14 @@ mod tests {
         assert_eq!(asked.len(), 2, "one catch-up and one current country read: {asked:?}");
         assert!(
             asked[0].contains(&format!(
-                "change_type=new&item_type=show&catalogs=netflix&from={covered}&to={country_until}"
+                "change_type=new&item_type=show&catalogs=netflix.subscription&from={covered}&to={country_until}"
             )),
             "the first call covers exactly the inactive interval: {}",
             asked[0]
         );
         assert!(
             asked[1].contains(&format!(
-                "change_type=new&item_type=show&catalogs=netflix&from={country_until}&to={at}"
+                "change_type=new&item_type=show&catalogs=netflix.subscription&from={country_until}&to={at}"
             )),
             "only after catch-up does the market join the current read: {}",
             asked[1]
@@ -1281,6 +1325,79 @@ mod tests {
         let kept = lock(&motn.kept);
         assert_eq!(kept.added_covered_until.get("netflix@US"), Some(&at));
         assert_eq!(kept.added_until.get("US"), Some(&at));
+    }
+
+    /// A market whose missed additions are all older than a first look reads none of them: it joins the country's
+    /// read straight away, rather than spending the day's budget on a month of changes nobody will be shown.
+    #[tokio::test]
+    async fn a_market_gap_older_than_a_first_look_joins_the_country_unread() {
+        let (motn, requests) = counting_motn().await;
+        let at = 100 * DAY;
+        {
+            let mut kept = lock(&motn.kept);
+            kept.services.insert("us".into(), vec!["netflix".into()]);
+            kept.services_at = at;
+            kept.added_wanted.insert("netflix@US".into(), at);
+            kept.added_covered_until.insert("netflix@US".into(), at - 20 * DAY);
+            kept.added_until.insert("US".into(), at - 10 * DAY);
+        }
+
+        motn.pass(at).await;
+        let asked = lock(&requests).clone();
+        assert_eq!(asked.len(), 1, "the country's read alone: {asked:?}");
+        let first_look = at - FIRST_LOOK_BACK;
+        assert!(
+            asked[0].contains(&format!("catalogs=netflix.subscription&from={first_look}&to={at}")),
+            "{asked:?}"
+        );
+        assert_eq!(lock(&motn.kept).added_covered_until.get("netflix@US"), Some(&at));
+    }
+
+    /// A read the API can no longer be asked for starts again from the request: additions from further back than the
+    /// API reads (a month), or a look ahead that now starts in the past. Resuming either never finishes.
+    #[tokio::test]
+    async fn a_snapshot_the_api_can_no_longer_answer_starts_again() {
+        let (motn, requests) = counting_motn().await;
+        let at = 100 * DAY;
+        let stuck = |from: i64, to: i64| ChangeProgress {
+            from,
+            to,
+            catalogs: vec!["netflix".into()],
+            cursor: Some("stale-cursor".into()),
+            ..ChangeProgress::default()
+        };
+        {
+            let mut kept = lock(&motn.kept);
+            kept.changes.insert("added".into(), stuck(at - 40 * DAY, at - 33 * DAY));
+            kept.changes.insert("soon".into(), stuck(at - 5 * DAY, at + 25 * DAY));
+        }
+        let new = ChangeRequest::new("added", "US", "new", &["netflix"], at - DAY, at, 1);
+        assert!(motn.changes(new).await.is_some());
+        let ahead = ChangeRequest::new("soon", "US", "expiring", &["netflix"], at, at + 30 * DAY, 1);
+        assert!(motn.changes(ahead).await.is_some());
+        let asked = lock(&requests).clone();
+        assert!(asked[0].contains(&format!("from={}&to={at}", at - DAY)), "{asked:?}");
+        assert!(asked[1].contains(&format!("from={at}&to={}", at + 30 * DAY)), "{asked:?}");
+        assert!(asked.iter().all(|q| !q.contains("stale-cursor")), "{asked:?}");
+    }
+
+    /// A read kept from before reads were limited to subscriptions paged a country's rentals and purchases too: it is
+    /// dropped once, on load, and asked again filtered.
+    #[test]
+    fn reads_kept_from_before_the_subscription_filter_are_dropped() {
+        let dir = temp("subscription-only");
+        let body = serde_json::json!({
+            "top": {}, "added": {}, "added_until": {}, "services": {}, "services_at": 0, "wanted": {}, "spent": [0, 0],
+            "changes": {"added-country:US": {"from": 1, "to": 2, "catalogs": ["prime"], "cursor": "c"}}
+        });
+        std::fs::write(dir.join(FILE), serde_json::to_vec(&body).unwrap()).unwrap();
+        let motn = Motn::new(Some("unused".into()), Some(&dir));
+        assert!(lock(&motn.kept).changes.is_empty());
+        lock(&motn.kept).changes.insert("next".into(), ChangeProgress::default());
+        assert!(motn.save());
+        let restarted = Motn::new(Some("unused".into()), Some(&dir));
+        assert_eq!(lock(&restarted.kept).changes.len(), 1, "a filtered read is resumed, not dropped again");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]
@@ -1409,7 +1526,7 @@ mod tests {
             .unwrap();
         assert_eq!(lock(&requests).len(), 5, "the restart resumes at cursor D");
         assert!(lock(&requests)[4].contains("cursor=D"));
-        assert!(lock(&requests)[4].contains("catalogs=netflix&from=1&to=2000"));
+        assert!(lock(&requests)[4].contains("catalogs=netflix.subscription&from=1&to=2000"));
         assert_eq!(done.catalogs, vec!["netflix"]);
         assert_eq!(done.read.len(), 125);
         assert!(done.read.iter().all(|(_, show)| show.at == Some(timestamp)));
@@ -1436,7 +1553,13 @@ mod tests {
         );
         assert_eq!(asked.iter().filter(|path| path.contains("change_type=expiring")).count(), 1);
         assert_eq!(asked.iter().filter(|path| path.contains("change_type=upcoming")).count(), 1);
-        assert!(asked.iter().filter(|path| path.contains("catalogs=hbo%2Cnetflix")).count() >= 1);
+        assert!(
+            asked
+                .iter()
+                .filter(|path| path.contains("catalogs=hbo.subscription%2Cnetflix.subscription"))
+                .count()
+                >= 1
+        );
 
         motn.pass(at + SOON_AFTER).await;
         assert_eq!(lock(&requests).len(), 5, "the next due pass adds the same two country-wide calls");

@@ -1,5 +1,6 @@
-//! Isolated JustWatch source (docs/CATALOG-justwatch.md). Fetches "most popular" (TRENDING) titles for
-//! a streaming provider via the unofficial GraphQL API and maps them to IMDb-keyed items. Nothing here
+//! Isolated JustWatch source (docs/CATALOG.md), asked only for the "New on <service>" rows and only with
+//! `JUSTWATCH_NEW_ROWS` on. Fetches a provider's titles via the unofficial GraphQL API and maps them to
+//! IMDb-keyed items. Nothing here
 //! can affect the dataset resource: every failure returns `Err(())`, which the handler turns into empty
 //! rows. User input never reaches this module — provider codes come from a fixed table.
 
@@ -46,6 +47,8 @@ pub struct TrendingItem {
     /// When it arrives on the service, or leaves it — Unix seconds, and only the leaving and coming charts
     /// have one. A popularity chart is about now, so there is no date to carry and this is `None`.
     pub at: Option<i64>,
+    /// TMDB's poster path for a title a TMDB list named; `None` for the other sources, whose art is found by id.
+    pub poster: Option<String>,
 }
 
 /// The source seam — the real JustWatch client in prod, a fake in tests. `country` is per-request (an
@@ -281,7 +284,7 @@ pub fn parse_popular(body: &str) -> Chart {
         let moviedb = ext.and_then(|x| x.tmdb_id).and_then(|s| s.parse::<i64>().ok());
         let year = content.original_release_year;
         let rank = out.len();
-        out.push(TrendingItem { imdb, moviedb, title, rank, year, at: None });
+        out.push(TrendingItem { imdb, moviedb, title, rank, year, at: None, poster: None });
     }
     Chart { items: out, present: true, edges: total }
 }
@@ -406,7 +409,15 @@ pub fn parse_new_titles(body: &str, want: ObjectType) -> Vec<TrendingItem> {
         }
         let moviedb = ext.and_then(|x| x.tmdb_id).and_then(|s| s.parse::<i64>().ok());
         let rank = out.len();
-        out.push(TrendingItem { imdb, moviedb, title, rank, year: content.original_release_year, at: None });
+        out.push(TrendingItem {
+            imdb,
+            moviedb,
+            title,
+            rank,
+            year: content.original_release_year,
+            at: None,
+            poster: None,
+        });
     }
     out
 }
@@ -700,7 +711,8 @@ mod tests {
                 title: "Alpha".into(),
                 rank: 0,
                 year: Some(1999),
-                at: None
+                at: None,
+                poster: None
             }
         );
         assert_eq!(
@@ -711,7 +723,8 @@ mod tests {
                 title: "Beta".into(),
                 rank: 1,
                 year: None,
-                at: None
+                at: None,
+                poster: None
             }
         );
     }
