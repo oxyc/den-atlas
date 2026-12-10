@@ -631,6 +631,17 @@ fn routes() -> Value {
         },
         {
             "method": "GET",
+            "path": "/index/kids-home.json",
+            "example": "/index/kids-home.json",
+            "about": "The reviewed Kid Home row catalogue. A source is an atlas query phrase with its reviewed \
+                      score floor, an exact franchise seed or an exact filter selection; a client fetches those \
+                      ordinary routes, omits rows too short to display and keeps paging the rows that can page.",
+            "returns": "{rows:[{id, title, heading:{id, args, fallback}, group, source}]}: heading the \
+                        locale-neutral identity and verbatim substitution values plus canonical English; title \
+                        is the legacy English heading",
+        },
+        {
+            "method": "GET",
             "path": "/index/title/{type}/{tmdbId}.json",
             "example": "/index/title/movie/1.json",
             "about": "One title as the corpus describes it. A title with no card is {type, id, indexed: false}: \
