@@ -92,8 +92,9 @@ on several services floats up). Data is the unofficial **JustWatch** GraphQL API
 fetched server-side and cached in-process (~6h, serve-stale-on-error). Each meta carries the **IMDb id**
 (a plain Stremio client + Cinemeta resolve the detail page from it) plus JustWatch's **TMDB id** as
 `moviedb_id` — the key the Den app maps rows through (it bridges everything via TMDB). No TMDB API calls,
-no `meta` resource. The module is fully **isolated**: if JustWatch breaks, catalog rows go empty and the
-dataset resource is unaffected; with no outbound internet the rows are simply empty. Tunables:
+no JustWatch-backed `meta` (the `meta` resource listed under Routes is answered from the store, not from
+JustWatch). The module is fully **isolated**: if JustWatch breaks,
+catalog rows go empty and the dataset resource is unaffected; with no outbound internet the rows are simply empty. Tunables:
 `JW_COUNTRY`, `JW_PROVIDERS`, `JW_CACHE_TTL_SECS`. Catalog data from JustWatch.
 
 Each manifest catalog keeps Stremio's required canonical-English `name` and also publishes an additive
