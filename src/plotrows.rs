@@ -153,6 +153,28 @@ pub struct PlotFacets {
     /// the same cell as `by_value`: the writer writes a cell to one tier or neither.
     tentative: Tier,
     titles: usize,
+    /// Per axis, how many distinct titles carry any of its values: in all, among movies, among series. Worked
+    /// out once at load because every browse row's coverage asks it, and it never changes.
+    known: HashMap<String, AxisKnown>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct AxisKnown {
+    movies: usize,
+    series: usize,
+}
+
+/// Each axis of `by_value`: the distinct titles carrying any of its values, by type.
+fn known_per_axis(by_value: &Tier) -> HashMap<String, AxisKnown> {
+    by_value
+        .iter()
+        .map(|(axis, values)| {
+            let keys: std::collections::HashSet<Key> =
+                values.values().flat_map(Carrying::iter).map(|(key, _)| key).collect();
+            let series = keys.iter().filter(|key| key.0 == MediaType::Tv).count();
+            (axis.clone(), AxisKnown { movies: keys.len() - series, series })
+        })
+        .collect()
 }
 
 pub struct FacetSchema {
@@ -233,7 +255,8 @@ impl PlotFacets {
         }
         shrink(&mut by_value);
         shrink(&mut tentative);
-        Ok(PlotFacets { by_value, tentative, titles: described })
+        let known = known_per_axis(&by_value);
+        Ok(PlotFacets { by_value, tentative, titles: described, known })
     }
 
     /// The old `plotFacetsFile` sidecar.
@@ -261,7 +284,8 @@ impl PlotFacets {
                 by_value.entry(axis).or_default().entry(value).or_default().push(key, confidence);
             }
         }
-        Ok(PlotFacets { by_value, tentative: HashMap::new(), titles })
+        let known = known_per_axis(&by_value);
+        Ok(PlotFacets { by_value, tentative: HashMap::new(), titles, known })
     }
 
     pub fn len(&self) -> usize {
@@ -305,15 +329,13 @@ impl PlotFacets {
     }
 
     pub fn coverage_for(&self, axis: &str, media_type: Option<MediaType>) -> usize {
-        self.by_value
-            .get(if axis == "structure" { "chronology" } else { axis })
-            .into_iter()
-            .flat_map(|values| values.values())
-            .flat_map(Carrying::iter)
-            .map(|(key, _)| key)
-            .filter(|key| media_type.is_none() || Some(key.0) == media_type)
-            .collect::<std::collections::HashSet<_>>()
-            .len()
+        let known = self.known.get(if axis == "structure" { "chronology" } else { axis }).copied();
+        let known = known.unwrap_or_default();
+        match media_type {
+            None => known.movies + known.series,
+            Some(MediaType::Movie) => known.movies,
+            Some(MediaType::Tv) => known.series,
+        }
     }
 
     /// Whether rows can be built on `axis` at all: the store carries it (after the `structure` alias).
@@ -1015,6 +1037,41 @@ pub(crate) mod tests {
         assert!(facets.matching(MediaType::Movie, &[pair("ending", "sad")]).is_empty());
         assert!(facets.matching(MediaType::Movie, &[pair("colour", "blue")]).is_empty());
         assert!(facets.matching(MediaType::Movie, &[]).is_empty());
+    }
+
+    /// The coverage read at load is the one the per-request scan used to count: the distinct titles carrying
+    /// any value of the axis, `structure` read as `chronology`, for either type or both, and 0 for no axis.
+    #[test]
+    fn coverage_read_at_load_equals_the_scan_it_replaced() {
+        let sample = r#"{ "schema": 1, "facets": {
+            "movie:1": {"ending": {"value": "open", "confidence": "high"},
+                        "chronology": {"value": "nonlinear", "confidence": "high"}},
+            "tv:1": {"ending": {"value": "closed", "confidence": "low"}},
+            "movie:2": {"ending": {"value": "open", "confidence": "medium"}, "tone": {"value": "bleak", "confidence": "high"}},
+            "tv:3": {"chronology": {"value": "linear", "confidence": "high"}},
+            "tv:4": {"tone": {"value": null, "confidence": null}}
+        } }"#;
+        let facets = PlotFacets::from_bytes(sample.as_bytes()).unwrap();
+        let scan = |axis: &str, media_type: Option<MediaType>| {
+            facets
+                .by_value
+                .get(if axis == "structure" { "chronology" } else { axis })
+                .into_iter()
+                .flat_map(|values| values.values())
+                .flat_map(Carrying::iter)
+                .map(|(key, _)| key)
+                .filter(|key| media_type.is_none() || Some(key.0) == media_type)
+                .collect::<std::collections::HashSet<_>>()
+                .len()
+        };
+        for axis in ["ending", "tone", "chronology", "structure", "colour"] {
+            for scope in [None, Some(MediaType::Movie), Some(MediaType::Tv)] {
+                assert_eq!(facets.coverage_for(axis, scope), scan(axis, scope), "{axis} {scope:?}");
+            }
+        }
+        assert_eq!(facets.coverage_for("ending", None), 3, "movie 1, movie 2 and series 1 are three titles");
+        assert_eq!(facets.coverage("structure"), 2);
+        assert_eq!(facets.coverage_for("tone", Some(MediaType::Tv)), 0);
     }
 
     /// Every title of `media_type` a constraint list matches, as a sorted list.
