@@ -182,7 +182,8 @@ impl IndexQuestion {
                 };
                 let (skip, limit) = (number("skip", 0), number("limit", ROW_PAGE).min(MAX_ROW_PAGE));
                 let floor = den_index::DISPLAY_CONFIDENCE_FLOOR;
-                let eligible = |id, kind| indexes.eligible_in(&maturity_snapshot, (kind, id));
+                let admitted = indexes.eligibility(&maturity_snapshot);
+                let eligible = |id, kind| admitted((kind, id));
                 let titles = if *mood {
                     plot.titles_with_mood_where(
                         label,
@@ -270,10 +271,9 @@ impl IndexQuestion {
                     .and_then(|v| v.parse().ok())
                     .unwrap_or(NEIGHBOUR_K)
                     .min(MAX_NEIGHBOUR_K);
+                let admitted = indexes.eligibility(&maturity_snapshot);
                 let ids: Vec<u32> = plot
-                    .nearest_where(*tmdb_id, *media_type, MAX_NEIGHBOUR_K, |id, kind| {
-                        indexes.eligible_in(&maturity_snapshot, (kind, id))
-                    })
+                    .nearest_where(*tmdb_id, *media_type, MAX_NEIGHBOUR_K, |id, kind| admitted((kind, id)))
                     .iter()
                     .take(k)
                     .map(|n| n.tmdb_id)
