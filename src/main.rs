@@ -425,8 +425,6 @@ async fn main() {
         }
     }
 
-    // External remains the default during migration. The local engine is compiled and selected separately;
-    // merely merging this code neither loads the model nor changes the deployed request path.
     let embed = embed_proxy();
 
     // Off unless TITLE_SEARCH is set (on for anything but empty or 0): the tvOS app fuses every addon search
