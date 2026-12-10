@@ -970,6 +970,71 @@ fn maturity_index_state(name: &str) -> Arc<AppState> {
     Arc::new(AppState { index: Some(index), ..AppState::for_test(Some(ds)) })
 }
 
+/// A mood or subgenre row pages the label's order as it stood before the order was memoised: the titles the
+/// policy admits, in the order the label ranks them, whatever the page. The order is worked out once, for
+/// every page and every policy.
+#[tokio::test]
+async fn a_label_row_pages_what_the_per_request_scan_gave() {
+    use den_index::MediaType::{Movie, Tv};
+    let state = maturity_index_state("den-atlas-label-rows");
+    let indexes = state.index.as_ref().unwrap().get(|| ()).await.unwrap().0;
+    let floor = den_index::DISPLAY_CONFIDENCE_FLOOR;
+    let mut totals = std::collections::HashMap::new();
+    let mut kept_out = false;
+    for policy_query in [
+        "",
+        "maximumAge=12&unknownRatings=block&kidAudience=child-or-teen",
+        "maximumAge=13&unknownRatings=block",
+    ] {
+        let policy = crate::maturity::Policy::from_query(policy_query).unwrap();
+        let snapshot = indexes.maturity_snapshot(policy);
+        let eligible = |id, kind| indexes.eligible_in(&snapshot, (kind, id));
+        for (media_type, type_) in [(Movie, "movie"), (Tv, "series")] {
+            for (family, label) in
+                [("subgenre", "Heist"), ("subgenre", "Campy%2FCult"), ("mood", "Tense"), ("mood", "Nowhere")]
+            {
+                let decoded = percent_decode(label);
+                let old = if family == "mood" {
+                    indexes.plot.titles_with_mood_where(
+                        &decoded,
+                        Some(media_type),
+                        floor,
+                        0,
+                        indexes.population,
+                        eligible,
+                    )
+                } else {
+                    indexes.plot.titles_with_subgenre_where(
+                        &decoded,
+                        Some(media_type),
+                        floor,
+                        0,
+                        indexes.population,
+                        eligible,
+                    )
+                };
+                let first = *totals.entry((type_, label)).or_insert(old.len());
+                kept_out |= old.len() < first;
+                for (skip, limit) in [(0, 20), (1, 1), (2, 5), (99, 1)] {
+                    let path = format!(
+                        "/index/rows/{type_}/{family}/{label}.json?skip={skip}&limit={limit}&{policy_query}"
+                    );
+                    let answer: serde_json::Value =
+                        serde_json::from_str(&body_of(get(&state, &path).await).await).unwrap();
+                    let ids: Vec<u32> = old.iter().skip(skip).take(limit).map(|&(id, _)| id).collect();
+                    assert_eq!(answer["ids"], serde_json::json!(ids), "{path}");
+                    assert_eq!(answer["total"], old.len(), "{path}");
+                }
+            }
+        }
+    }
+    assert!(kept_out, "a restricted policy keeps some titles out of a row, or the comparison proves little");
+    // Asking again for a row already served works nothing out.
+    for key in ["subgenre|movie|Heist", "mood|movie|Tense"] {
+        indexes.row_order(key.to_owned(), || panic!("{key}: the row's order was worked out again"));
+    }
+}
+
 fn maturity_bounds_state(name: &str) -> Arc<AppState> {
     let dir = std::env::temp_dir().join(format!("{name}-{}", std::process::id()));
     let ds = crate::queries::write_fixture_maturity_fan_bounds(&dir);

@@ -182,33 +182,24 @@ impl IndexQuestion {
                 };
                 let (skip, limit) = (number("skip", 0), number("limit", ROW_PAGE).min(MAX_ROW_PAGE));
                 let floor = den_index::DISPLAY_CONFIDENCE_FLOOR;
-                let admitted = indexes.eligibility(&maturity_snapshot);
-                let eligible = |id, kind| admitted((kind, id));
-                let titles = if *mood {
-                    plot.titles_with_mood_where(
-                        label,
-                        Some(*media_type),
-                        floor,
-                        0,
-                        indexes.population,
-                        eligible,
-                    )
-                } else {
-                    plot.titles_with_subgenre_where(
-                        label,
-                        Some(*media_type),
-                        floor,
-                        0,
-                        indexes.population,
-                        eligible,
-                    )
-                };
-                let total = titles.len();
                 let family = if *mood { "mood" } else { "subgenre" };
+                let kind = if *media_type == den_index::MediaType::Tv { "tv" } else { "movie" };
+                // The label's whole order, worked out once and shared by every page and every policy
+                // (`Indexes::row_order`); maturity is applied to it below, before the page is cut.
+                let order = indexes.row_order(format!("{family}|{kind}|{label}"), || {
+                    let titles = if *mood {
+                        plot.titles_with_mood(label, Some(*media_type), floor, 0, indexes.population)
+                    } else {
+                        plot.titles_with_subgenre(label, Some(*media_type), floor, 0, indexes.population)
+                    };
+                    titles.into_iter().map(|(id, kind)| (kind, id)).collect()
+                });
+                let admitted = indexes.eligibility(&maturity_snapshot);
+                let titles = order.iter().copied().filter(|&key| admitted(key));
                 let constraints = [(family.to_owned(), label.clone())];
                 serde_json::json!({
-                    "ids": titles.iter().skip(skip).take(limit).map(|&(id, _)| id).collect::<Vec<u32>>(),
-                    "total": total,
+                    "ids": titles.clone().skip(skip).take(limit).map(|(_, id)| id).collect::<Vec<u32>>(),
+                    "total": titles.count(),
                     "coverage": crate::schema::row_coverage(indexes, *media_type, &constraints),
                 })
             }
