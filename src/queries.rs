@@ -98,6 +98,8 @@ pub struct Indexes {
     filter: OnceLock<FilterIndex>,
     /// `/index/schema.json`, serialised (`Indexes::schema_json`).
     schema: OnceLock<String>,
+    /// The label vocabularies a stock Stremio client picks from (`Indexes::taxonomy`).
+    taxonomy: OnceLock<crate::stremio::Taxonomy>,
     /// Per store row, the titles whose fan picks name it: each as (where it stands in their picks, their row).
     fan_links: OnceLock<Vec<Vec<(u32, u32)>>>,
 }
@@ -892,6 +894,11 @@ impl Indexes {
         self.schema.get_or_init(|| crate::schema::document(self).to_string())
     }
 
+    /// The label vocabularies the manifest offers a stock Stremio client, worked out once from the labels.
+    pub fn taxonomy(&self) -> &crate::stremio::Taxonomy {
+        self.taxonomy.get_or_init(|| crate::stremio::Taxonomy::of(&self.plot))
+    }
+
     /// A title's vote count — what every browse row is ORDERED by.
     ///
     /// TMDB's `vote_count` where the ratings index names the row, else the store's own `votes` column,
@@ -1343,6 +1350,12 @@ impl IndexQueries {
     fn touch(&self) -> Option<Arc<Indexes>> {
         lock(&self.loaded).clone()
     }
+
+    /// The indexes if they are in memory now, without waiting for a load: what the manifest reads its label
+    /// vocabularies from, so a probe of it never queues behind the first load.
+    pub fn loaded(&self) -> Option<Arc<Indexes>> {
+        self.touch()
+    }
 }
 
 /// Load the indexes as atlas starts, so no visitor's request waits for them.
@@ -1601,6 +1614,7 @@ fn load(sources: &Sources) -> Result<(Indexes, String), String> {
         aggregates: Mutex::new(HashMap::new()),
         filter: OnceLock::new(),
         schema: OnceLock::new(),
+        taxonomy: OnceLock::new(),
         fan_links: OnceLock::new(),
     };
     eprintln!("{}", indexes.row_order_source());

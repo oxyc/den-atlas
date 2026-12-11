@@ -24,12 +24,16 @@ struct CatalogExtra {
     is_required: bool,
     /// The values a client offers for the extra; omitted for a free one (`search`, `skip`, `country`).
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    options: Vec<&'static str>,
+    options: Vec<String>,
 }
 
 impl CatalogExtra {
     fn free(name: &'static str, is_required: bool) -> Self {
         CatalogExtra { name, is_required, options: Vec::new() }
+    }
+
+    fn genre(is_required: bool, options: Vec<String>) -> Self {
+        CatalogExtra { name: "genre", is_required, options }
     }
 }
 
@@ -120,8 +124,16 @@ struct Manifest {
 /// browses catalogs as rows skips them). `soon` adds each service's leaving and coming rows (Movie of the Night on).
 /// `airing` credits TVmaze, whose schedules `/airing/tv/<tmdbId>` serves. `tmdb` credits TMDB, which atlas reads
 /// when `TMDB_PROXY` names a proxy or the title search reads TMDB's daily export. `index` (`INDEX_QUERIES`) is what a
-/// meta for an IMDb id and the provider rows' `genre` extra are answered from. `justwatch` credits JustWatch, which
-/// only the New rows ask, and only with `JUSTWATCH_NEW_ROWS`.
+/// meta for an IMDb id and the provider rows' `genre` extra are answered from: `None` without them, and with them
+/// the labels' vocabularies (`stremio::UNLOADED` while the indexes are not yet in memory, when the provider rows
+/// offer the whole genre table and the mood and subgenre catalogs are not declared yet). `justwatch` credits
+/// JustWatch, which only the New rows ask, and only with `JUSTWATCH_NEW_ROWS`.
+///
+/// With the labels loaded, a `Mood` and a `Subgenre` catalog are declared for each type. Each takes one REQUIRED
+/// `genre` extra whose options are the labels: a stock Stremio client lists a catalog with a required extra under
+/// Discover with a picker, and keeps it off its Board, where a row with nothing picked would be empty. `genre` is the
+/// one extra every client renders as a picker. Asked with no label, the catalog answers no titles, which is what keeps
+/// it out of the Den apps' browse rows (`handler::catalog::handle_taxonomy_catalog`).
 ///
 /// The `meta` resource is declared when anything answers it: the store for the IMDb ids it holds, and the store or
 /// the title search's export for the `tmdb:` ids the search catalog lists a title by when it knows no IMDb id.
@@ -131,10 +143,11 @@ pub fn manifest_json(
     title_search: bool,
     soon: bool,
     airing: bool,
-    index: bool,
+    taxonomy: Option<&crate::stremio::Taxonomy>,
     tmdb: bool,
     justwatch: bool,
 ) -> String {
+    let index = taxonomy.is_some();
     // Region `auto` → each catalog accepts a `country` extra the app forwards; a fixed country needs none.
     let auto = config.region == Region::Auto;
     let mut catalogs: Vec<Catalog> = catalog::catalog_entries(&config.providers, soon)
@@ -152,12 +165,13 @@ pub fn manifest_json(
                 // for the same first page forever, with nothing to tell it the row had ended.
                 extra.push(CatalogExtra::free("skip", false));
                 // Optional, so a client that sends none (the Den apps) gets the row as it always has.
-                if index {
-                    extra.push(CatalogExtra {
-                        name: "genre",
-                        is_required: false,
-                        options: crate::stremio::genre_options(),
-                    });
+                if let Some(taxonomy) = taxonomy {
+                    let options = if taxonomy.is_loaded() {
+                        taxonomy.genres.iter().map(|&name| name.to_owned()).collect()
+                    } else {
+                        crate::stremio::genre_options()
+                    };
+                    extra.push(CatalogExtra::genre(false, options));
                 }
                 extra
             },
@@ -174,6 +188,31 @@ pub fn manifest_json(
                 den_provider_id: None,
                 den_provider_ids: Vec::new(),
             });
+        }
+    }
+    if let Some(taxonomy) = taxonomy.filter(|taxonomy| taxonomy.is_loaded()) {
+        for type_ in ["movie", "series"] {
+            for (id, name, heading_id, mood) in [
+                (crate::stremio::MOOD_CATALOG_ID, "Mood", "atlas.catalog.mood", true),
+                (crate::stremio::SUBGENRE_CATALOG_ID, "Subgenre", "atlas.catalog.subgenre", false),
+            ] {
+                let labels = taxonomy.labels(mood);
+                if labels.is_empty() {
+                    continue;
+                }
+                catalogs.push(Catalog {
+                    type_: type_.to_owned(),
+                    id: id.to_owned(),
+                    name: name.to_owned(),
+                    heading: crate::heading::Heading::fixed(heading_id, name),
+                    extra: vec![
+                        CatalogExtra::genre(true, labels.to_vec()),
+                        CatalogExtra::free("skip", false),
+                    ],
+                    den_provider_id: None,
+                    den_provider_ids: Vec::new(),
+                });
+            }
         }
     }
     // The dataset is always derived from Wikipedia; the streaming rows credit only the sources this operator has on —
@@ -231,7 +270,17 @@ mod tests {
     /// The manifest with TMDB and JustWatch off, which is what every test below that is not about their credits
     /// asks for.
     fn manifest_json(config: &Config, title_search: bool, soon: bool, airing: bool, index: bool) -> String {
-        super::manifest_json(config, title_search, soon, airing, index, false, false)
+        let taxonomy = index.then_some(&crate::stremio::UNLOADED);
+        super::manifest_json(config, title_search, soon, airing, taxonomy, false, false)
+    }
+
+    /// A taxonomy as a loaded store gives one: two genres worth offering, two moods and three subgenres.
+    fn taxonomy() -> crate::stremio::Taxonomy {
+        crate::stremio::Taxonomy {
+            genres: vec!["Animation", "Drama"],
+            subgenres: ["Heist", "Space Opera", "Coming of Age"].map(str::to_owned).to_vec(),
+            moods: ["Tense", "Cozy"].map(str::to_owned).to_vec(),
+        }
     }
 
     /// TMDB's required sentence is in the manifest when atlas reads TMDB (a proxy, or the title search's export)
@@ -244,7 +293,7 @@ mod tests {
                 title_search,
                 false,
                 false,
-                false,
+                None,
                 tmdb,
                 false,
             );
@@ -322,13 +371,13 @@ mod tests {
             "JustWatch is asked nothing: {with_motn:?}"
         );
         let justwatch =
-            texts(super::manifest_json(&Config::default_config(), false, true, false, false, false, true));
+            texts(super::manifest_json(&Config::default_config(), false, true, false, None, false, true));
         assert!(justwatch[2].contains("JustWatch"), "{justwatch:?}");
         let without = texts(manifest_json(&Config::default_config(), false, false, false, false));
         assert!(!without.iter().any(|t| t.contains("Movie of the Night")), "{without:?}");
         let none = Config { providers: Vec::new(), ..Config::default_config() };
         assert_eq!(texts(manifest_json(&none, false, false, false, false)).len(), 1, "Wikipedia alone");
-        let none_justwatch = texts(super::manifest_json(&none, false, false, false, false, false, true));
+        let none_justwatch = texts(super::manifest_json(&none, false, false, false, None, false, true));
         assert_eq!(none_justwatch.len(), 1, "no service rows, so nothing of JustWatch's is shown");
         let airing = texts(manifest_json(&none, false, false, true, false));
         assert_eq!(airing.len(), 2);
@@ -401,6 +450,74 @@ mod tests {
         let skip =
             &catalogs(true)[0]["extra"].as_array().unwrap().iter().find(|e| e["name"] == "skip").cloned();
         assert!(skip.as_ref().unwrap().get("options").is_none());
+    }
+
+    /// With the labels loaded, the provider rows offer the genres the labels use, and a Mood and a Subgenre catalog
+    /// per type take one required `genre` extra of the labels, most populated first, and page with `skip`. Without
+    /// the labels (no index, or the indexes not yet in memory) there are none of them.
+    #[test]
+    fn taxonomy_catalogs_take_a_required_genre_of_the_labels() {
+        let taxonomy = taxonomy();
+        let v: serde_json::Value = serde_json::from_str(&super::manifest_json(
+            &Config::default_config(),
+            true,
+            false,
+            false,
+            Some(&taxonomy),
+            false,
+            false,
+        ))
+        .unwrap();
+        let catalogs = v["catalogs"].as_array().unwrap();
+        let extra = |catalog: &serde_json::Value, name: &str| {
+            catalog["extra"].as_array().unwrap().iter().find(|e| e["name"] == name).cloned()
+        };
+        let options = |extra: &serde_json::Value| -> Vec<String> {
+            extra["options"].as_array().unwrap().iter().map(|o| o.as_str().unwrap().to_owned()).collect()
+        };
+        for (id, heading, labels) in [
+            (crate::stremio::MOOD_CATALOG_ID, "atlas.catalog.mood", &taxonomy.moods),
+            (crate::stremio::SUBGENRE_CATALOG_ID, "atlas.catalog.subgenre", &taxonomy.subgenres),
+        ] {
+            let found: Vec<&serde_json::Value> = catalogs.iter().filter(|c| c["id"] == id).collect();
+            assert_eq!(
+                found.iter().map(|c| c["type"].as_str().unwrap()).collect::<Vec<_>>(),
+                ["movie", "series"]
+            );
+            for catalog in found {
+                let genre = extra(catalog, "genre").expect("a genre extra");
+                assert_eq!(genre["isRequired"], true, "kept off a client's Board, listed under Discover");
+                assert_eq!(&options(&genre), labels);
+                assert_eq!(extra(catalog, "skip").unwrap()["isRequired"], false, "paged by skip");
+                assert_eq!(catalog["heading"]["id"], heading);
+                assert_eq!(catalog["heading"]["fallback"], catalog["name"]);
+                assert!(catalog.get("denProviderIds").is_none() && catalog.get("denProviderId").is_none());
+            }
+        }
+        // The provider rows' own genre extra is the genres the labels use, still optional.
+        let nfx = catalogs.iter().find(|c| c["id"] == "jw-nfx").unwrap();
+        let genre = extra(nfx, "genre").unwrap();
+        assert_eq!(genre["isRequired"], false);
+        assert_eq!(options(&genre), ["Animation", "Drama"]);
+
+        for taxonomy in [None, Some(&crate::stremio::UNLOADED)] {
+            let v: serde_json::Value = serde_json::from_str(&super::manifest_json(
+                &Config::default_config(),
+                true,
+                false,
+                false,
+                taxonomy,
+                false,
+                false,
+            ))
+            .unwrap();
+            assert!(
+                !v["catalogs"].as_array().unwrap().iter().any(|c| c["id"]
+                    .as_str()
+                    .is_some_and(|id| crate::stremio::taxonomy_catalog_is_mood(id).is_some())),
+                "no labels to offer"
+            );
+        }
     }
 
     /// den-spec capabilities-v1 §5: `["dataset"]` whatever the config, and nothing else in the manifest changes —

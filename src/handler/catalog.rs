@@ -31,6 +31,9 @@ pub(super) async fn handle_catalog(
     if id == titles::CATALOG_ID {
         return handle_title_search(method, headers, type_, extra, state, maturity).await;
     }
+    if let Some(mood) = crate::stremio::taxonomy_catalog_is_mood(id) {
+        return handle_taxonomy_catalog(method, headers, type_, mood, extra, state, maturity).await;
+    }
     // A fixed-country config wins; an `auto` config takes the forwarded `country` extra; else default.
     let forwarded = extra_value(extra, "country");
     let country = config.country(forwarded.as_deref(), &state.default_country);
@@ -87,6 +90,73 @@ pub(super) async fn handle_catalog(
         }
         None => json_response(r#"{"error":"not_found"}"#, StatusCode::NOT_FOUND),
     }
+}
+
+/// `GET /catalog/{movie|series}/{den-mood|den-subgenre}/genre=<label>[&skip=<n>].json` — the titles carrying one
+/// mood or subgenre, in the order `/index/rows/…` gives them (`index::label_row`: the same order, the same
+/// maturity policy), a hundred a page, until the row ends in an empty page.
+///
+/// The catalogs declare `genre` as REQUIRED, so a stock client always sends one. A request with none — which is
+/// how the Den apps, reading every catalog without a service as a browse row, ask — or with a label the labels do
+/// not hold, answers no titles: the app drops an empty row, and no label is ever guessed for it. 404 without the
+/// index routes (`INDEX_QUERIES`), where the manifest declares neither catalog.
+async fn handle_taxonomy_catalog(
+    method: &Method,
+    headers: &axum::http::HeaderMap,
+    type_: &str,
+    mood: bool,
+    extra: &str,
+    state: &Arc<AppState>,
+    maturity: crate::maturity::Policy,
+) -> Response {
+    let started = Instant::now();
+    let (Some(media_type), true) = (index_media_type(type_), state.index.is_some()) else {
+        return json_response(r#"{"error":"not_found"}"#, StatusCode::NOT_FOUND);
+    };
+    let empty = || serve_json(method, headers, r#"{"metas":[]}"#.to_owned(), DATASET_ANSWER, None);
+    let Some(label) = extra_value(extra, "genre").map(|label| percent_decode(&label)) else {
+        return empty().await;
+    };
+    let skip = extra_value(extra, "skip").and_then(|s| s.parse::<usize>().ok()).unwrap_or(0);
+    let indexes = match loaded_indexes(state).await {
+        Ok(Some(indexes)) => indexes,
+        Ok(None) => return json_response(r#"{"error":"not_found"}"#, StatusCode::NOT_FOUND),
+        Err(resp) => return *resp,
+    };
+    if !indexes.taxonomy().labels(mood).contains(&label) {
+        return empty().await;
+    }
+    let hosts = state.catalog.poster_hosts().clone();
+    let answer = move || {
+        let has_card = |key| crate::stremio::card_title(&indexes, key).is_some();
+        let (ids, _) =
+            index::label_row(&indexes, media_type, mood, &label, (skip, MAX_ROW_PAGE), maturity, has_card);
+        let items: Vec<crate::justwatch::TrendingItem> = ids
+            .into_iter()
+            .enumerate()
+            .filter_map(|(rank, id)| crate::stremio::catalog_item(&indexes, (media_type, id), rank))
+            .collect();
+        crate::catalog::render_metas(&items, index::stremio_type(media_type), None, &hosts)
+    };
+    let body = match state.admission.cpu(answer).await {
+        Ok(body) => body,
+        Err(crate::admission::RunError::Busy) => return overloaded(crate::admission::Class::Cpu),
+        Err(crate::admission::RunError::Failed(e)) => {
+            eprintln!("taxonomy catalog failed: {e}");
+            return json_response(r#"{"error":"index_failed"}"#, StatusCode::INTERNAL_SERVER_ERROR);
+        }
+    };
+    let resp = serve_json_for_policy(
+        method,
+        headers,
+        body,
+        DATASET_ANSWER,
+        None,
+        maturity,
+        maturity.restricted() && state.maturity_providers.applies_to(maturity.region),
+    )
+    .await;
+    with_timing(resp, &format!("total;dur={}", ms(started.elapsed())))
 }
 
 /// The indexes, loading them if they are not yet; `None` without `INDEX_QUERIES`. A failed load is the 503 to answer.

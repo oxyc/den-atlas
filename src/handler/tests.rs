@@ -1788,6 +1788,97 @@ async fn index_queries_answer_from_the_dataset() {
     assert!(body_of(get(&state, "/dataset.json").await).await.contains(r#""queries":true"#));
 }
 
+/// A stock client browses the moods and subgenres through the manifest's `den-mood` / `den-subgenre` catalogs:
+/// declared once the indexes are in memory, paged with `skip`, in the order `/index/rows/…` gives and under the
+/// same maturity policy; with no label (what a Den app asks) or an unknown one, no titles.
+#[tokio::test]
+async fn the_taxonomy_catalogs_page_the_labels_a_stock_client_picks() {
+    let state = index_state("den-atlas-taxonomy-catalogs");
+    let json = |body: String| serde_json::from_str::<serde_json::Value>(&body).unwrap();
+    let early = get(&state, "/manifest.json").await;
+    assert_eq!(early.headers()["cache-control"], "public, max-age=60", "labels not in memory yet");
+    assert!(!body_of(early).await.contains("den-mood"));
+    // The first index query loads them.
+    assert_eq!(get(&state, "/index/taxonomy.json").await.status(), 200);
+    let manifest = get(&state, "/manifest.json").await;
+    assert_ne!(manifest.headers()["cache-control"], "public, max-age=60");
+    let manifest = json(body_of(manifest).await);
+    let options = |id: &str, type_: &str| -> Vec<String> {
+        let catalog = manifest["catalogs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["id"] == id && c["type"] == type_)
+            .unwrap_or_else(|| panic!("no {id} for {type_}"));
+        let genre = catalog["extra"].as_array().unwrap().iter().find(|e| e["name"] == "genre").unwrap();
+        assert_eq!(genre["isRequired"], true);
+        genre["options"].as_array().unwrap().iter().map(|o| o.as_str().unwrap().to_owned()).collect()
+    };
+    assert_eq!(options("den-subgenre", "movie"), ["Heist", "Campy/Cult"]);
+    assert_eq!(options("den-mood", "series"), ["Tense"]);
+
+    let page = |path: &'static str| {
+        let state = Arc::clone(&state);
+        async move { json(body_of(get(&state, path).await).await)["metas"].clone() }
+    };
+    let ids = |metas: &serde_json::Value| -> Vec<u64> {
+        metas.as_array().unwrap().iter().map(|m| m["moviedb_id"].as_u64().unwrap()).collect()
+    };
+    let heist = page("/catalog/movie/den-subgenre/genre=Heist.json").await;
+    assert_eq!(ids(&heist), [1, 2, 3], "the order /index/rows/movie/subgenre/Heist gives");
+    assert_eq!(heist[0]["id"], "tt0000001");
+    assert_eq!(heist[0]["name"], "One");
+    assert_eq!(heist[0]["type"], "movie");
+    assert_eq!(heist[0]["releaseInfo"], "1985");
+    assert_eq!(heist[0]["posterPath"], "/1.jpg");
+    assert_eq!(ids(&page("/catalog/movie/den-subgenre/genre=Heist&skip=1.json").await), [2, 3]);
+    assert_eq!(ids(&page("/catalog/movie/den-subgenre/genre=Heist&skip=3.json").await), Vec::<u64>::new());
+    assert_eq!(ids(&page("/catalog/movie/den-subgenre/genre=Campy%2FCult.json").await), [3]);
+    assert_eq!(ids(&page("/catalog/movie/den-mood/genre=Tense.json").await), [1]);
+    assert_eq!(ids(&page("/catalog/series/den-subgenre/genre=Heist.json").await), [4]);
+    // No label, a label the labels do not hold, and a mood asked as a subgenre: no titles, never a guess.
+    for path in [
+        "/catalog/movie/den-mood.json",
+        "/catalog/movie/den-subgenre/skip=0.json",
+        "/catalog/movie/den-subgenre/genre=Nope.json",
+        "/catalog/movie/den-subgenre/genre=Tense.json",
+    ] {
+        let answer = get(&state, path).await;
+        assert_eq!(answer.status(), 200, "{path}");
+        assert_eq!(body_of(answer).await, r#"{"metas":[]}"#, "{path}");
+    }
+    assert_eq!(get(&state, "/catalog/tv/den-mood/genre=Tense.json").await.status(), 404);
+    // Without the index routes neither catalog exists.
+    let off = Arc::new(AppState::for_test(None));
+    assert_eq!(get(&off, "/catalog/movie/den-mood/genre=Tense.json").await.status(), 404);
+}
+
+/// The taxonomy catalogs apply the request's content policy to the whole row before the page is cut, exactly as
+/// `/index/rows/…` does.
+#[tokio::test]
+async fn the_taxonomy_catalogs_apply_the_content_policy() {
+    let state = maturity_index_state("den-atlas-taxonomy-catalogs-policy");
+    let ids = |body: String| -> Vec<u64> {
+        serde_json::from_str::<serde_json::Value>(&body).unwrap()["metas"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["moviedb_id"].as_u64().unwrap())
+            .collect()
+    };
+    let row = "/catalog/movie/den-subgenre/genre=Heist";
+    let open = get(&state, &format!("{row}.json")).await;
+    assert_eq!(ids(body_of(open).await), [1, 2, 3]);
+    let teen = get(&state, &format!("{row}.json?maximumAge=13&region=FI")).await;
+    assert_eq!(ids(body_of(teen).await), [2, 3], "the same row /index/rows gives under this ceiling");
+    let paged = get(&state, &format!("{row}&skip=1.json?maximumAge=13&region=FI")).await;
+    assert_eq!(ids(body_of(paged).await), [3], "the policy is applied before the page is cut");
+    let child = get(&state, &format!("{row}.json?maximumAge=13&kidAudience=child")).await;
+    assert_eq!(ids(body_of(child).await), [3]);
+    let bad = get(&state, &format!("{row}.json?maximumAge=banana")).await;
+    assert_eq!(bad.status(), 400);
+}
+
 /// Off by default, and a malformed question is a 404 that never loads the index.
 #[tokio::test]
 async fn index_queries_are_off_unless_configured_and_refuse_malformed_paths() {

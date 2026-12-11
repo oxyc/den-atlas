@@ -176,30 +176,17 @@ impl IndexQuestion {
             Self::Schema => return indexes.schema_json().to_owned(),
             Self::KidsHome => crate::kids_home::json(),
             Self::Rows { media_type, mood, label } => {
-                let maturity_snapshot = indexes.maturity_snapshot(maturity);
                 let number = |key: &str, default: usize| {
                     query_param(query, key).and_then(|v| v.parse().ok()).unwrap_or(default)
                 };
                 let (skip, limit) = (number("skip", 0), number("limit", ROW_PAGE).min(MAX_ROW_PAGE));
-                let floor = den_index::DISPLAY_CONFIDENCE_FLOOR;
+                let (ids, total) =
+                    label_row(indexes, *media_type, *mood, label, (skip, limit), maturity, |_| true);
                 let family = if *mood { "mood" } else { "subgenre" };
-                let kind = if *media_type == den_index::MediaType::Tv { "tv" } else { "movie" };
-                // The label's whole order, worked out once and shared by every page and every policy
-                // (`Indexes::row_order`); maturity is applied to it below, before the page is cut.
-                let order = indexes.row_order(format!("{family}|{kind}|{label}"), || {
-                    let titles = if *mood {
-                        plot.titles_with_mood(label, Some(*media_type), floor, 0, indexes.population)
-                    } else {
-                        plot.titles_with_subgenre(label, Some(*media_type), floor, 0, indexes.population)
-                    };
-                    titles.into_iter().map(|(id, kind)| (kind, id)).collect()
-                });
-                let admitted = indexes.eligibility(&maturity_snapshot);
-                let titles = order.iter().copied().filter(|&key| admitted(key));
                 let constraints = [(family.to_owned(), label.clone())];
                 serde_json::json!({
-                    "ids": titles.clone().skip(skip).take(limit).map(|(_, id)| id).collect::<Vec<u32>>(),
-                    "total": titles.count(),
+                    "ids": ids,
+                    "total": total,
                     "coverage": crate::schema::row_coverage(indexes, *media_type, &constraints),
                 })
             }
@@ -296,6 +283,41 @@ impl IndexQuestion {
         };
         body.to_string()
     }
+}
+
+/// One page of a mood or subgenre row: the TMDB ids from `skip` on, at most `limit`, and the row's total, with the
+/// policy's maturity applied to the whole row before the page is cut. Both `/index/rows/…` and the Stremio taxonomy
+/// catalogs (`catalog::handle_taxonomy_catalog`) answer through it, so a label's order and what a policy admits can
+/// never differ between them. `page` is `(skip, limit)`; `keep` drops further titles before the page is cut, for a
+/// caller that cannot show some (the catalogs, a title with no card to name it).
+pub(super) fn label_row(
+    indexes: &crate::queries::Indexes,
+    media_type: den_index::MediaType,
+    mood: bool,
+    label: &str,
+    page: (usize, usize),
+    maturity: crate::maturity::Policy,
+    keep: impl Fn((den_index::MediaType, u32)) -> bool,
+) -> (Vec<u32>, usize) {
+    let (skip, limit) = page;
+    let plot = &indexes.plot;
+    let maturity_snapshot = indexes.maturity_snapshot(maturity);
+    let floor = den_index::DISPLAY_CONFIDENCE_FLOOR;
+    let family = if mood { "mood" } else { "subgenre" };
+    let kind = if media_type == den_index::MediaType::Tv { "tv" } else { "movie" };
+    // The label's whole order, worked out once and shared by every page and every policy
+    // (`Indexes::row_order`); maturity is applied to it below, before the page is cut.
+    let order = indexes.row_order(format!("{family}|{kind}|{label}"), || {
+        let titles = if mood {
+            plot.titles_with_mood(label, Some(media_type), floor, 0, indexes.population)
+        } else {
+            plot.titles_with_subgenre(label, Some(media_type), floor, 0, indexes.population)
+        };
+        titles.into_iter().map(|(id, kind)| (kind, id)).collect()
+    });
+    let admitted = indexes.eligibility(&maturity_snapshot);
+    let titles = order.iter().copied().filter(|&key| admitted(key) && keep(key));
+    (titles.clone().skip(skip).take(limit).map(|(_, id)| id).collect(), titles.count())
 }
 
 /// A browse row's constraints: every query pair but paging and policy.

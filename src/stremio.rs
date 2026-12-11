@@ -28,9 +28,101 @@ impl<'a> MetaId<'a> {
     }
 }
 
-/// The `genre` extra's options: the labels' genre vocabulary, the names a meta's `genres` use.
-pub fn genre_options() -> Vec<&'static str> {
-    crate::recommend::GENRE_NAMES.iter().map(|&(name, _)| name).collect()
+/// The `genre` extra's options with no store to read them from: the whole genre vocabulary, the names a meta's
+/// `genres` use.
+pub fn genre_options() -> Vec<String> {
+    crate::recommend::GENRE_NAMES.iter().map(|&(name, _)| name.to_owned()).collect()
+}
+
+/// The `id` of the catalog a stock client browses the moods by, and the one it browses the subgenres by.
+pub const MOOD_CATALOG_ID: &str = "den-mood";
+pub const SUBGENRE_CATALOG_ID: &str = "den-subgenre";
+
+/// Which label family a taxonomy catalog `id` browses: `Some(true)` for moods, `Some(false)` for subgenres.
+pub fn taxonomy_catalog_is_mood(id: &str) -> Option<bool> {
+    match id {
+        MOOD_CATALOG_ID => Some(true),
+        SUBGENRE_CATALOG_ID => Some(false),
+        _ => None,
+    }
+}
+
+/// The vocabularies a stock Stremio client picks from, read off the labels: the primary genres the labels use, and
+/// every subgenre and every mood, most populated first (a client that must pick one starts on the first).
+///
+/// All three are empty for `UNLOADED`.
+#[derive(Debug, Default)]
+pub struct Taxonomy {
+    pub genres: Vec<&'static str>,
+    pub subgenres: Vec<String>,
+    pub moods: Vec<String>,
+}
+
+/// What the manifest offers while the indexes are not in memory.
+pub static UNLOADED: Taxonomy = Taxonomy { genres: Vec::new(), subgenres: Vec::new(), moods: Vec::new() };
+
+impl Taxonomy {
+    pub fn of(plot: &den_index::Index) -> Self {
+        // The labels' primary genre is one of `GENRE_NAMES`; a name no title carries is not offered, and Animation
+        // stays because the labels flag it separately (`animated`) rather than as a primary genre.
+        let used: Vec<&str> = plot.primary_genre_counts().into_iter().map(|(name, _)| name).collect();
+        let mut genres: Vec<&'static str> = crate::recommend::GENRE_NAMES
+            .iter()
+            .map(|&(name, _)| name)
+            .filter(|&name| name == "Animation" || used.contains(&name))
+            .collect();
+        if genres.len() <= 1 {
+            // Labels with no primary genres at all: the table is the only vocabulary there is.
+            genres = crate::recommend::GENRE_NAMES.iter().map(|&(name, _)| name).collect();
+        }
+        Taxonomy {
+            genres,
+            subgenres: plot.subgenre_labels().into_iter().map(str::to_owned).collect(),
+            moods: plot.mood_labels().into_iter().map(str::to_owned).collect(),
+        }
+    }
+
+    /// Whether the indexes this was read from were in memory.
+    pub fn is_loaded(&self) -> bool {
+        !self.genres.is_empty()
+    }
+
+    /// The labels of one family.
+    pub fn labels(&self, mood: bool) -> &[String] {
+        if mood {
+            &self.moods
+        } else {
+            &self.subgenres
+        }
+    }
+}
+
+/// The name a title's card gives it, if the store holds one.
+pub fn card_title(indexes: &Indexes, key: Key) -> Option<&str> {
+    Some(indexes.cards.as_ref()?.get(&key)?.title)
+}
+
+/// A title as a catalog row (`catalog::render_metas`): keyed by its IMDb id where the store has one, else by
+/// `tmdb:<id>` which atlas's own meta answers, with its card's name, year and TMDB poster path. `None` for a title
+/// with no card, which has no name to show. `rank` is its place in the row.
+pub fn catalog_item(indexes: &Indexes, key: Key, rank: usize) -> Option<crate::justwatch::TrendingItem> {
+    let (media_type, id) = key;
+    let card = indexes.cards.as_ref()?.get(&key)?;
+    let imdb = indexes
+        .store
+        .store
+        .imdb_id(media_type, id)
+        .filter(|imdb| crate::handler::valid_imdb(imdb))
+        .map_or_else(|| format!("tmdb:{id}"), str::to_owned);
+    Some(crate::justwatch::TrendingItem {
+        imdb,
+        moviedb: Some(i64::from(id)),
+        title: card.title.to_owned(),
+        rank,
+        year: card.year,
+        at: None,
+        poster: card.poster_path.map(str::to_owned),
+    })
 }
 
 /// A title's genres by name: the labels' primary genre first, then animation and the facts' genres.
@@ -188,10 +280,10 @@ mod tests {
     #[test]
     fn every_genre_option_names_a_genre_id() {
         let options = genre_options();
-        assert!(options.contains(&"Drama") && options.contains(&"Science Fiction"));
-        for option in options {
+        assert!(options.iter().any(|o| o == "Drama") && options.iter().any(|o| o == "Science Fiction"));
+        for option in &options {
             let id = crate::recommend::genre_named(option).unwrap();
-            assert_eq!(crate::recommend::genre_name(id), Some(option));
+            assert_eq!(crate::recommend::genre_name(id), Some(option.as_str()));
         }
     }
 }

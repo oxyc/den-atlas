@@ -413,6 +413,18 @@ async fn route(State(state): State<Arc<AppState>>, req: Request) -> Response {
         return json_response(body, status);
     }
     if route == "/manifest.json" {
+        // The labels' vocabularies come from the indexes if they are in memory (they load as atlas starts); a
+        // manifest asked before that offers none of them and is cached for a minute, not an hour.
+        let loaded = state.index.as_ref().and_then(|queries| queries.loaded());
+        let taxonomy = state
+            .index
+            .is_some()
+            .then(|| loaded.as_deref().map_or(&crate::stremio::UNLOADED, |indexes| indexes.taxonomy()));
+        let cache_control = if taxonomy.is_some_and(|taxonomy| !taxonomy.is_loaded()) {
+            "public, max-age=60"
+        } else {
+            "public, max-age=3600, stale-while-revalidate=600, stale-if-error=86400"
+        };
         return serve_json(
             &method,
             &headers,
@@ -421,11 +433,11 @@ async fn route(State(state): State<Arc<AppState>>, req: Request) -> Response {
                 state.titles.is_some(),
                 state.motn.enabled(),
                 state.tvmaze.enabled(),
-                state.index.is_some(),
+                taxonomy,
                 state.tmdb_proxy || state.catalog.asks_tmdb(),
                 state.catalog.asks_justwatch(),
             ),
-            "public, max-age=3600, stale-while-revalidate=600, stale-if-error=86400",
+            cache_control,
             None,
         )
         .await;
