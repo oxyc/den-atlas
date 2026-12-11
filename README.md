@@ -17,6 +17,30 @@ this" and the billboard from a dataset of derived labels and vectors. It plays n
 
 To work on it, see [CONTRIBUTING.md](CONTRIBUTING.md); to report a vulnerability, [SECURITY.md](SECURITY.md).
 
+## Quick start
+
+The image serves a dataset it does not contain, so fetch one first (the script needs curl, cosign, python3 and
+shasum, and checks the release's signature), then mount it:
+
+```sh
+git clone https://github.com/oxyc/den-atlas && cd den-atlas
+scripts/fetch-dataset.sh        # downloads and verifies the published dataset into ./data
+docker run -d --name den-atlas -p 8080:8080 --read-only -e INDEX_QUERIES=1 \
+  -v "$PWD/data:/app/data:ro" ghcr.io/oxyc/den-atlas:latest
+```
+
+Check it answers:
+
+```sh
+curl -s localhost:8080/health                         # {"status":"ok"}
+curl -s localhost:8080/manifest.json | jq .resources  # ["dataset","catalog","meta"]
+curl -s localhost:8080/dataset.json | jq '.count, .embeddingModel, .dims'
+```
+
+Install it in Stremio (Add-ons → paste the URL into the addon search field) or in Den (Settings → Plugins) with
+`http://localhost:8080/manifest.json`; from another device, use the host's address in place of `localhost`. Every
+setting is optional; see [Configuration](#configuration) and [Deploy](#deploy).
+
 ## What is inside
 
 A self-hosted **dataset addon** for Den. It holds the shared **feature
@@ -490,6 +514,8 @@ Every variable is optional; the binary reads the process environment only (no `.
 | `ATLAS_BODY_JOBS` | `4` | simultaneous POST body aggregations; its bounded queue holds twice this many requests for 100 ms, then answers `503` with `Retry-After`. An upload that does not finish in 30 seconds answers `408` and releases its slot |
 | `TMDB_PROXY` | unset | den-edge's TMDB proxy base (e.g. `http://den-edge:8080/tmdb`), which atlas asks for TMDB's vote counts, scores and credits (see above; only alongside `INDEX_QUERIES`) and for the lists behind the catalog rows (docs/CATALOG.md, 750 ms apart); atlas holds no TMDB key. Unset ⇒ atlas serves what `CACHE_DIR` keeps and asks for nothing, and the rows are Movie of the Night's alone |
 | `TMDB_DAILY_MAX` | `1500` | questions atlas asks the proxy in a UTC day, two seconds apart. A full vote sweep is ~4,800, so it spreads over a few days; den-edge's own ceiling (`TMDB_DAILY_MAX` there) is shared with the web app's guests and must leave room for this |
+| `POSTER_IMDB_BASE` | `https://images.metahub.space/poster/medium` | the image host a catalog meta's `poster` points at for a title with an IMDb id, joined with `/<imdb id>/img` (Metahub's layout) |
+| `POSTER_TMDB_BASE` | `https://image.tmdb.org/t/p/w342` | the image host a catalog meta's `poster` points at for a title known only by its TMDB id, joined with the poster path |
 | `MATURITY_PROVIDERS` | unset | comma-separated box-local maturity authorities: `kavi` (Finnish series), `imda` (Singapore films and episode-range TV submissions), and `kmrb` (Korean streaming movies/series; needs `KMRB_SERVICE_KEY`). Exact, unambiguous matches apply to viewers in every region, retain authority jurisdiction, and persist normalized observations under `CACHE_DIR`; no raw provider response enters dataset or release artifacts |
 | `KMRB_SERVICE_KEY` | unset | data.go.kr service key required only when `MATURITY_PROVIDERS` includes `kmrb`; it is sent to the gateway but never cached or logged |
 | `MATURITY_DAILY_MAX` | `4000` | upstream questions each maturity provider may ask in one UTC day |
@@ -608,12 +634,12 @@ cosign verify \
 
 Smoke test:
 ```sh
-curl -s localhost:8081/health                        # {"status":"ok"}, or "degraded" with a reason
-curl -s localhost:8081/manifest.json | jq .resources # ["dataset","catalog"]
-curl -s localhost:8081/dataset.json | jq '.count, .embeddingModel, .dims'
-curl -s localhost:8081/catalog/movie/jw-nfx.json | jq '.metas | length'  # live rows (needs TMDB_PROXY)
-curl -s -H "Authorization: Bearer $METRICS_TOKEN" localhost:8081/metrics  # only with METRICS_TOKEN set
+curl -s localhost:8080/health                        # {"status":"ok"}, or "degraded" with a reason
+curl -s localhost:8080/manifest.json | jq .resources # ["dataset","catalog"], plus "meta" with INDEX_QUERIES
+curl -s localhost:8080/dataset.json | jq '.count, .embeddingModel, .dims'
+curl -s localhost:8080/catalog/movie/jw-nfx.json | jq '.metas | length'  # live rows (needs TMDB_PROXY)
+curl -s -H "Authorization: Bearer $METRICS_TOKEN" localhost:8080/metrics  # only with METRICS_TOKEN set
 ```
 
-To install: Den → Settings → Plugins → add `http://<den-ip>:8081/manifest.json` (the app needs https or a
-LAN/private-range host over http). Den's discovery then answers from here.
+To install: paste `http://<host>:8080/manifest.json` into Stremio's addon search field or into Den → Settings →
+Plugins (Den needs https, or a LAN/private-range host over http).

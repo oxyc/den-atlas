@@ -341,6 +341,8 @@ pub struct CatalogState {
     /// starts listening, while rows render on a background refresh. A poster that appeared with index
     /// warmth would be worse than one that is simply absent.
     posters: Option<Arc<Posters>>,
+    /// The image hosts a meta's `poster` URL points at (`POSTER_IMDB_BASE`, `POSTER_TMDB_BASE`).
+    poster_hosts: PosterHosts,
     /// Movie of the Night's kept lists, which lead a service's rows where they exist (`motn.rs`).
     motn: Option<Arc<Motn>>,
     /// TMDB's lists, which follow the leads (`tmdbrows.rs`); `None` without `TMDB_PROXY`, leaving the leads alone.
@@ -459,6 +461,7 @@ impl CatalogState {
             justwatch_new_rows: false,
             more: Mutex::new(HashMap::new()),
             posters: None,
+            poster_hosts: PosterHosts::default(),
             asked: Mutex::new(HashMap::new()),
             refreshes_ahead: AtomicBool::new(false),
         }
@@ -503,6 +506,11 @@ impl CatalogState {
     /// The same, naming TMDB's poster path beside each meta the dataset holds one for.
     pub fn with_posters(self, posters: Arc<Posters>) -> Self {
         Self { posters: Some(posters), ..self }
+    }
+
+    /// The same, with the poster URLs of its metas built on `hosts` instead of the defaults.
+    pub fn with_poster_hosts(self, hosts: PosterHosts) -> Self {
+        Self { poster_hosts: hosts, ..self }
     }
 
     /// Whether the last row refresh (TMDB, or JustWatch's New rows) succeeded — the `/health` freshness signal
@@ -675,7 +683,7 @@ impl CatalogState {
                 Soon::Coming => motn.coming(provider, country),
             };
             let items = motn::trending(&shows.unwrap_or_default(), matches!(obj, ObjectType::Show));
-            let body = render_metas(&items, stremio_type, self.posters.as_deref());
+            let body = render_metas(&items, stremio_type, self.posters.as_deref(), &self.poster_hosts);
             return Some(CatalogResponse { body, fresh: true, upstream: None, stale: false });
         }
         let row = if catalog_id == TRENDING_ID && !providers.is_empty() {
@@ -723,7 +731,7 @@ impl CatalogState {
         match fetched {
             // Complete: cache it and call it fresh.
             Some(a) if a.complete => {
-                let body = render_metas(&a.items, stremio_type, self.posters.as_deref());
+                let body = render_metas(&a.items, stremio_type, self.posters.as_deref(), &self.poster_hosts);
                 self.cache.put(&key, body.clone());
                 self.note_more(&key, more);
                 self.last_refresh_ok.store(true, Ordering::Relaxed);
@@ -736,7 +744,10 @@ impl CatalogState {
                 self.last_refresh_ok.store(false, Ordering::Relaxed);
                 let (body, stale) = match self.cache.get(&key) {
                     Lookup::Fresh(v) | Lookup::Stale(v) => (v, true),
-                    Lookup::Miss => (render_metas(&a.items, stremio_type, self.posters.as_deref()), false),
+                    Lookup::Miss => (
+                        render_metas(&a.items, stremio_type, self.posters.as_deref(), &self.poster_hosts),
+                        false,
+                    ),
                 };
                 Some(CatalogResponse { body, fresh: false, upstream, stale })
             }
@@ -747,7 +758,9 @@ impl CatalogState {
                 self.last_refresh_ok.store(false, Ordering::Relaxed);
                 let (body, stale) = match self.cache.get(&key) {
                     Lookup::Fresh(v) | Lookup::Stale(v) => (v, true),
-                    Lookup::Miss => (render_metas(&[], stremio_type, self.posters.as_deref()), false),
+                    Lookup::Miss => {
+                        (render_metas(&[], stremio_type, self.posters.as_deref(), &self.poster_hosts), false)
+                    }
                 };
                 Some(CatalogResponse { body, fresh: false, upstream, stale })
             }
@@ -1111,6 +1124,37 @@ pub fn page_of(body: &str, skip: usize) -> String {
     parsed.to_string()
 }
 
+/// The image hosts a meta's `poster` URL points at. `imdb_base` is joined with `/<imdb id>/img` (Metahub's
+/// layout, Cinemeta's own source); `tmdb_base` with a TMDB poster path (`/abc.jpg`). Both carry no trailing slash.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PosterHosts {
+    pub imdb_base: String,
+    pub tmdb_base: String,
+}
+
+impl Default for PosterHosts {
+    fn default() -> Self {
+        Self {
+            imdb_base: "https://images.metahub.space/poster/medium".to_owned(),
+            tmdb_base: "https://image.tmdb.org/t/p/w342".to_owned(),
+        }
+    }
+}
+
+impl PosterHosts {
+    /// The defaults, with either base replaced by the value given (`POSTER_IMDB_BASE`, `POSTER_TMDB_BASE`).
+    pub fn with_overrides(imdb_base: Option<&str>, tmdb_base: Option<&str>) -> Self {
+        let base = |given: Option<&str>, default: String| {
+            given.map_or(default, |v| v.trim_end_matches('/').to_owned())
+        };
+        let defaults = Self::default();
+        Self {
+            imdb_base: base(imdb_base, defaults.imdb_base),
+            tmdb_base: base(tmdb_base, defaults.tmdb_base),
+        }
+    }
+}
+
 /// TMDB's poster path for one item, where the dataset holds one for that exact title. The media type is half
 /// the key: TMDB's movie and TV id spaces overlap, so id 95 is Armageddon as a film and Buffy as a series.
 fn poster_path(
@@ -1131,7 +1175,12 @@ fn poster_path(
 /// A title listed a second time under another IMDb id with the same TMDB id is dropped, the first (higher
 /// ranked) row kept. The sources dedupe by IMDb id, but JustWatch can carry one show under two IMDb ids
 /// (TMDB 332910 as tt44847531 and tt9280400), and the Den app, which keys rows by TMDB id, crashed on the pair.
-pub fn render_metas(items: &[TrendingItem], stremio_type: &str, posters: Option<&Posters>) -> String {
+pub fn render_metas(
+    items: &[TrendingItem],
+    stremio_type: &str,
+    posters: Option<&Posters>,
+    hosts: &PosterHosts,
+) -> String {
     let media_type = match stremio_type {
         "movie" => Some(MediaType::Movie),
         "series" => Some(MediaType::Tv),
@@ -1149,11 +1198,10 @@ pub fn render_metas(items: &[TrendingItem], stremio_type: &str, posters: Option<
                 m["imdb_id"] = serde_json::json!(it.imdb);
                 // Metahub stays the art beside `posterPath`: the dataset carries most films but a minority of
                 // series, and a client prefers `posterPath` and falls back to this.
-                m["poster"] =
-                    serde_json::json!(format!("https://images.metahub.space/poster/medium/{}/img", it.imdb));
+                m["poster"] = serde_json::json!(format!("{}/{}/img", hosts.imdb_base, it.imdb));
             } else if let Some(path) = path {
                 // A title atlas knows only by its TMDB id (`tmdb:<id>`) has no metahub art.
-                m["poster"] = serde_json::json!(format!("https://image.tmdb.org/t/p/w342{path}"));
+                m["poster"] = serde_json::json!(format!("{}{path}", hosts.tmdb_base));
             }
             if let Some(tmdb) = it.moviedb {
                 m["moviedb_id"] = serde_json::json!(tmdb);
@@ -1335,16 +1383,43 @@ mod tests {
     fn a_meta_names_tmdbs_poster_path_where_the_dataset_holds_one() {
         let mut posters: Posters = HashMap::new();
         posters.insert((MediaType::Movie, 42), "/abc.jpg".into());
-        let body = render_metas(&[item("tt1", "A", 0)], "movie", Some(&posters));
+        let hosts = PosterHosts::default();
+        let body = render_metas(&[item("tt1", "A", 0)], "movie", Some(&posters), &hosts);
         assert!(body.contains(r#""posterPath":"/abc.jpg""#));
         assert!(body.contains("images.metahub.space/poster/medium/tt1/img"), "metahub stays the fallback");
 
         // TMDB's film and series ids overlap — 95 is Armageddon and Buffy — so the media type is half the key.
-        let series = render_metas(&[item("tt1", "A", 0)], "series", Some(&posters));
+        let series = render_metas(&[item("tt1", "A", 0)], "series", Some(&posters), &hosts);
         assert!(!series.contains("posterPath"), "a film's poster must not be claimed for a series id");
 
         // No sidecar, no claim: the row is exactly what it was before this existed.
-        assert!(!render_metas(&[item("tt1", "A", 0)], "movie", None).contains("posterPath"));
+        assert!(!render_metas(&[item("tt1", "A", 0)], "movie", None, &hosts).contains("posterPath"));
+    }
+
+    /// The image hosts are an operator's choice: the defaults are the ones atlas has always named, a configured
+    /// base replaces its host (a trailing slash does not double), and a title known only by its TMDB id is drawn
+    /// from the TMDB base.
+    #[test]
+    fn poster_hosts_default_to_the_public_ones_and_can_be_replaced() {
+        let defaults = PosterHosts::default();
+        assert_eq!(PosterHosts::with_overrides(None, None), defaults);
+
+        let hosts = PosterHosts::with_overrides(
+            Some("https://img.example.test/p/"),
+            Some("https://tmdb.example.test/w500"),
+        );
+        assert_eq!(hosts.imdb_base, "https://img.example.test/p");
+
+        let mut posters: Posters = HashMap::new();
+        posters.insert((MediaType::Movie, 42), "/abc.jpg".into());
+        let by_imdb = render_metas(&[item("tt1", "A", 0)], "movie", Some(&posters), &hosts);
+        assert!(by_imdb.contains(r#""poster":"https://img.example.test/p/tt1/img""#), "{by_imdb}");
+        assert!(!by_imdb.contains("metahub"), "{by_imdb}");
+
+        let tmdb_only = TrendingItem { moviedb: Some(42), ..item("tmdb:42", "A", 0) };
+        let by_tmdb = render_metas(&[tmdb_only], "movie", Some(&posters), &hosts);
+        assert!(by_tmdb.contains(r#""poster":"https://tmdb.example.test/w500/abc.jpg""#), "{by_tmdb}");
+        assert!(!by_tmdb.contains("image.tmdb.org"), "{by_tmdb}");
     }
 
     /// The date is what a "coming" row is for: without it a card can only say "soon", and the row can only be
@@ -1352,15 +1427,17 @@ mod tests {
     #[test]
     fn a_meta_names_when_it_arrives_where_the_chart_knows() {
         let dated = TrendingItem { at: Some(1_789_000_000), ..item("tt1", "A", 0) };
-        assert!(render_metas(&[dated], "series", None).contains(r#""denAt":1789000000"#));
-        assert!(!render_metas(&[item("tt1", "A", 0)], "series", None).contains("denAt"));
+        let hosts = PosterHosts::default();
+        assert!(render_metas(&[dated], "series", None, &hosts).contains(r#""denAt":1789000000"#));
+        assert!(!render_metas(&[item("tt1", "A", 0)], "series", None, &hosts).contains("denAt"));
     }
 
     /// Without this a client paging on scroll was handed the same first page forever, since the row ignored
     /// `skip` entirely — an endless list of titles it already had, and no way to learn the row had ended.
     #[test]
     fn a_row_pages_with_skip_and_ends_rather_than_repeating() {
-        let body = render_metas(&[item("tt1", "A", 0), item("tt2", "B", 1)], "movie", None);
+        let body =
+            render_metas(&[item("tt1", "A", 0), item("tt2", "B", 1)], "movie", None, &PosterHosts::default());
         assert_eq!(page_of(&body, 0), body, "the first page is the row itself, untouched");
 
         let second = page_of(&body, 1);
@@ -1380,7 +1457,12 @@ mod tests {
         let again = TrendingItem { moviedb: Some(332_910), ..item("tt9280400", "A Killer Story", 1) };
         let unmapped = TrendingItem { moviedb: None, ..item("tt3", "C", 2) };
         let unmapped_too = TrendingItem { moviedb: None, ..item("tt4", "D", 3) };
-        let body = render_metas(&[twin, again, item("tt2", "B", 4), unmapped, unmapped_too], "series", None);
+        let body = render_metas(
+            &[twin, again, item("tt2", "B", 4), unmapped, unmapped_too],
+            "series",
+            None,
+            &PosterHosts::default(),
+        );
         let ids: Vec<String> = serde_json::from_str::<serde_json::Value>(&body).unwrap()["metas"]
             .as_array()
             .unwrap()
