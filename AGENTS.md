@@ -1,9 +1,8 @@
 # Repository map and embedding guardrails
 
 Atlas owns discovery and query serving. Its normal image remains a small server that calls the internal
-`den-embed` HTTP service. The `embed/` package is the canonical embedding implementation and produces two
-optional release targets: the API-compatible `ghcr.io/oxyc/den-atlas-embed` service and the experimental
-integrated Atlas image. Read `docs/EMBED-MIGRATION.md` before changing either target or `EMBED_LOCAL`.
+`den-embed` HTTP service. The `embed/` package is the canonical embedding implementation and produces the
+optional release target `ghcr.io/oxyc/den-atlas-embed`. Read `docs/EMBED-MIGRATION.md` before changing it.
 
 ## Responsibility boundaries
 
@@ -30,7 +29,3 @@ part of the comparable identity; it may legitimately name the older build that c
 - An intentional model, tokenizer, inference-runtime behavior, pooling, quantization, token-cap, or
   vector-space change that changes the vectors must be coordinated in den-dataset as a new space with a
   complete corpus rebuild and publication. A release/version string changing does not imply such a move.
-
-Do not enable `EMBED_LOCAL` while moving image ownership or the compatibility service. Local inference is a
-separate rollout: the live dataset must expose the full identity it validates, memory/cold-start behavior must
-fit the Atlas unit, and the external service remains the rollback path.

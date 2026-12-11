@@ -18,7 +18,6 @@ pub(crate) fn loses_a_feature(reason: &str) -> bool {
             | "rows_unusable"
             | "votes_unusable"
             | "votes_pending"
-            | "embed_unavailable"
     )
 }
 
@@ -131,15 +130,6 @@ pub(super) fn health_body(
     }
 }
 
-fn embed_health(state: &AppState) -> Option<(&'static str, &'static str)> {
-    state.embed.as_ref().filter(|embed| embed.unready()).map(|_| {
-        (
-            "embed_unavailable",
-            "the configured embedding engine has not passed its corpus identity and inference canary",
-        )
-    })
-}
-
 pub(super) fn state_health(state: &AppState) -> Option<(&'static str, &'static str)> {
     health_state(
         state.dataset.is_some(),
@@ -151,7 +141,6 @@ pub(super) fn state_health(state: &AppState) -> Option<(&'static str, &'static s
         state.index.as_ref().is_some_and(|index| index.votes_unusable()),
         state.index.as_ref().is_some_and(|index| index.votes_pending()),
     )
-    .or_else(|| embed_health(state))
 }
 
 pub(super) fn state_health_body(state: &AppState) -> String {
@@ -169,11 +158,6 @@ pub(super) fn state_health_body(state: &AppState) -> String {
 /// where it is read, so a schema-break window that has quietly expired is reported the next time
 /// anyone looks, with no timer running.
 pub(crate) fn note_catalog_health(state: &AppState) {
-    note_health(state);
-}
-
-#[cfg(feature = "embedded-model")]
-pub(crate) fn note_embed_health(state: &AppState) {
     note_health(state);
 }
 

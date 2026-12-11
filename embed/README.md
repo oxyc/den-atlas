@@ -4,8 +4,7 @@ The embedding service behind Den's semantic search: **BAAI/bge-m3**, int8, 1024 
 HTTP by a small Rust binary (axum + ONNX Runtime via `ort` + HuggingFace `tokenizers`). den-atlas
 calls it to embed search queries; den-dataset runs the same image to embed the corpus.
 
-This package is now owned by the den-atlas workspace. Its library is the canonical engine; the binary
-keeps the old HTTP service intact while deployment migrates. See [`../docs/EMBED-MIGRATION.md`](../docs/EMBED-MIGRATION.md).
+This package is now owned by the den-atlas workspace. Its binary is the HTTP service. See [`../docs/EMBED-MIGRATION.md`](../docs/EMBED-MIGRATION.md).
 
 ## The alignment rule
 
@@ -118,9 +117,8 @@ captured from the Python service predate the ONNX Runtime 1.28 move and no longe
 
 ## Deploy
 
-Atlas releases publish the workspace targets as `ghcr.io/oxyc/den-atlas-embed` (`MAX_TOKENS=1024` for
-corpus compatibility) and `ghcr.io/oxyc/den-atlas-integrated`. The den-dataset byte-exact canary passed for
-the release 0.96.11 compatibility digest on its allowed native x86_64 workflow runner, so that image belongs
-to the current corpus space and needs no corpus rebuild. The den repository controls the separate service
-deployment; do not archive the standalone repository until that switch is live and verified. The integrated
-image remains unactivated. See the migration document.
+Atlas releases publish the service as `ghcr.io/oxyc/den-atlas-embed` (`MAX_TOKENS=1024` for corpus
+compatibility). The den-dataset byte-exact canary passed for the release 0.96.11 compatibility digest on its
+allowed native x86_64 workflow runner, so that image belongs to the current corpus space and needs no corpus
+rebuild. The den repository controls the separate service deployment; do not archive the standalone
+repository until that switch is live and verified. See the migration document.
