@@ -513,6 +513,11 @@ impl CatalogState {
         Self { poster_hosts: hosts, ..self }
     }
 
+    /// The hosts this catalog's metas point their posters at, for the other catalogs that draw the same cards.
+    pub fn poster_hosts(&self) -> &PosterHosts {
+        &self.poster_hosts
+    }
+
     /// Whether the last row refresh (TMDB, or JustWatch's New rows) succeeded — the `/health` freshness signal
     /// (ADDON-02).
     pub fn fresh(&self) -> bool {
