@@ -407,6 +407,10 @@ async fn main() {
     catalog = catalog.with_justwatch_new_rows(
         std::env::var("JUSTWATCH_NEW_ROWS").is_ok_and(|v| !v.is_empty() && v != "0"),
     );
+    catalog = catalog.with_poster_hosts(catalog::PosterHosts::with_overrides(
+        env_opt("POSTER_IMDB_BASE").as_deref(),
+        env_opt("POSTER_TMDB_BASE").as_deref(),
+    ));
     if let Some(ds) = dataset.as_ref() {
         catalog = catalog.with_store(Arc::clone(&ds.mapped));
     }
