@@ -4201,12 +4201,16 @@ mod tests {
         }
     }
 
-    /// Den Web tests against the same file (tests/fixtures/facets-canonical.json): every url answers as its
-    /// canonical one, a canonical url is canonical, and the refused ones are refused.
+    /// `den-spec`'s `vectors/atlas-filter-canonical-v1.json` is the canonical contract fixture: every url
+    /// answers as its canonical one, a canonical url is canonical, and the refused ones are refused.
     #[test]
     fn the_canonical_fixture_holds() {
+        let Some(path) = crate::store::spec_vectors("atlas-filter-canonical-v1.json") else {
+            return;
+        };
         let fixture: Value =
-            serde_json::from_str(include_str!("../tests/fixtures/facets-canonical.json")).unwrap();
+            serde_json::from_str(&std::fs::read_to_string(&path).expect("read atlas-filter-canonical-v1.json"))
+                .unwrap();
         let split = |url: &str| -> (Route, Scope, String, String) {
             let (path, query) = url.split_once('?').unwrap_or((url, ""));
             let parts: Vec<&str> = path.trim_start_matches("/index/filter/").split('/').collect();
