@@ -332,7 +332,6 @@ mod tests {
             };
         }
         vec![
-            fixture!("tests/fixtures/facets-canonical.json"),
             fixture!("tests/fixtures/tvmaze/169.json"),
             fixture!("tests/fixtures/tvmaze/55350.json"),
             fixture!("tests/fixtures/tvmaze/78665.json"),

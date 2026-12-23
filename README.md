@@ -290,7 +290,8 @@ or a release artifact.
 `/index/filter/<type>/…` is Den Web's stackable Search: a selection of values, AND-ed (an item may OR several
 values of its kind), and three questions
 about it (counts, titles, one kind's values). `/index/schema.json`'s `filter` object lists every kind with its
-`mode`, id format, listing and floors, the axis aliases and the canonical rules; `tests/fixtures/facets-canonical.json`
+`mode`, id format, listing and floors, the axis aliases and the canonical rules;
+[den-spec](https://github.com/oxyc/den-spec)'s `vectors/atlas-filter-canonical-v1.json`
 pins url → canonical url pairs a client can test against.
 
 - **`sel`** is `[-]<kind>:<id>` items joined by `,`. Kinds: `genre` (TMDB id; a series also under 10759/10765/10768),
