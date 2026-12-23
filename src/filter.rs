@@ -4208,9 +4208,10 @@ mod tests {
         let Some(path) = crate::store::spec_vectors("atlas-filter-canonical-v1.json") else {
             return;
         };
-        let fixture: Value =
-            serde_json::from_str(&std::fs::read_to_string(&path).expect("read atlas-filter-canonical-v1.json"))
-                .unwrap();
+        let fixture: Value = serde_json::from_str(
+            &std::fs::read_to_string(&path).expect("read atlas-filter-canonical-v1.json"),
+        )
+        .unwrap();
         let split = |url: &str| -> (Route, Scope, String, String) {
             let (path, query) = url.split_once('?').unwrap_or((url, ""));
             let parts: Vec<&str> = path.trim_start_matches("/index/filter/").split('/').collect();
