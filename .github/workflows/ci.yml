@@ -44,6 +44,8 @@ jobs:
       actions: read
     outputs:
       source_changed: ${{ steps.diff.outputs.source_changed }}
+      lock_changed: ${{ steps.diff.outputs.lock_changed }}
+      pr_targets: ${{ steps.diff.outputs.pr_targets }}
       tree: ${{ steps.diff.outputs.tree }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -54,12 +56,31 @@ jobs:
         env:
           EVENT: ${{ github.event_name }}
           BEFORE: ${{ github.event.before }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
           tree=$(scripts/ci-verdict.sh tree HEAD)
           echo "tree=$tree" >> "$GITHUB_OUTPUT"
+          # On PRs, skip building the standalone den-embed image when none of its inputs changed.
+          pr_targets=release
+          if [ "$EVENT" = pull_request ] && [ -n "$BASE_SHA" ]; then
+            changed=$(git diff --name-only "$BASE_SHA" HEAD 2>/dev/null || echo Dockerfile)
+            if ! grep -Eq '^(embed/|Dockerfile$|docker-bake\.hcl$|\.dockerignore$|Cargo\.toml$|Cargo\.lock$|VERSION$|\.github/workflows/ci\.yml$)' <<<"$changed"; then
+              pr_targets=atlas
+            fi
+          fi
+          echo "pr_targets=$pr_targets" >> "$GITHUB_OUTPUT"
+          # PRs only read main's rust-cache (never write it, to stay under the 10 GB repo quota), so when a
+          # merged PR updated Cargo.lock or a Cargo.toml, main still runs the Rust jobs once to refresh it.
+          lock_changed=false
+          if [ "$EVENT" = push ] && [ -n "$BEFORE" ] && [ "$BEFORE" != 0000000000000000000000000000000000000000 ]; then
+            if [ -n "$(git diff --name-only "$BEFORE" HEAD -- Cargo.lock Cargo.toml crates/den-index/Cargo.toml crates/den-titlesearch/Cargo.toml embed/Cargo.toml 2>/dev/null || true)" ]; then
+              lock_changed=true
+            fi
+          fi
+          echo "lock_changed=$lock_changed" >> "$GITHUB_OUTPUT"
           if [ "$EVENT" = workflow_dispatch ]; then
             echo "source_changed=true" >> "$GITHUB_OUTPUT"
             exit 0
@@ -90,7 +111,7 @@ jobs:
 
   test:
     needs: scope
-    if: needs.scope.outputs.source_changed == 'true'
+    if: needs.scope.outputs.source_changed == 'true' || needs.scope.outputs.lock_changed == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -102,31 +123,6 @@ jobs:
         with:
           repository: oxyc/den-spec
           path: den-spec-checkout
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy, rustfmt
-      - uses: Swatinem/rust-cache@v2
-
-      - name: Release helper
-        run: scripts/release-test.sh
-
-      - name: Dataset fetch authentication
-        run: scripts/fetch-dataset.test.sh
-
-      - name: Tests
-        run: cargo test --locked --workspace
-        env:
-          DEN_SPEC_DIR: ${{ github.workspace }}/den-spec-checkout
-
-      # Denied, not reported. The lint set here is small and the codebase is clean, so a new warning
-      # is a real signal rather than background noise to scroll past.
-      - name: Clippy
-        run: cargo clippy --locked --workspace --all-targets -- -D warnings
-
-      # rustfmt.toml is tuned to how this codebase was already written (see the comments there), so
-      # this gate holds the existing style rather than imposing a new one.
-      - name: Formatting
-        run: cargo fmt --all --check
 
       # The catalog talks to JustWatch over the network at runtime, and an audit probe once put
       # enough load on it to earn the host a 403. Nothing in CI should reach it.
@@ -154,12 +150,41 @@ jobs:
       # in the code instead: AppState::for_test wires an offline source, so no route test can reach
       # JustWatch however it is written. A guard that cannot be run here is not a guard.
 
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      # rustfmt.toml is tuned to how this codebase was already written (see the comments there), so
+      # this gate holds the existing style rather than imposing a new one.
+      - name: Formatting
+        run: cargo fmt --all --check
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Release helper
+        run: scripts/release-test.sh
+
+      - name: Dataset fetch authentication
+        run: scripts/fetch-dataset.test.sh
+
+      - name: Tests
+        run: cargo test --locked --workspace
+        env:
+          DEN_SPEC_DIR: ${{ github.workspace }}/den-spec-checkout
+
+      # Denied, not reported. The lint set here is small and the codebase is clean, so a new warning
+      # is a real signal rather than background noise to scroll past.
+      - name: Clippy
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+
   # den-index and den-titlesearch are meant to be pulled into a future Rust core linked into the tvOS app
   # (UniFFI) and the web app (Wasm), so they have to keep compiling for both. A check, not a build: nothing
   # links.
   portable:
     needs: scope
-    if: needs.scope.outputs.source_changed == 'true'
+    if: needs.scope.outputs.source_changed == 'true' || needs.scope.outputs.lock_changed == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -167,6 +192,8 @@ jobs:
         with:
           targets: wasm32-unknown-unknown, aarch64-apple-tvos
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: The portable crates compile for Wasm and tvOS
         run: |
           cargo check --locked -p den-index -p den-titlesearch --target wasm32-unknown-unknown
@@ -201,6 +228,7 @@ jobs:
   # pushing, for amd64 — the only arch the box runs. It reads main's cache but deliberately does not write it,
   # so an unmerged revision never overwrites the release cache.
   build-pr:
+    needs: scope
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     steps:
@@ -211,7 +239,13 @@ jobs:
           set -euo pipefail
           version=$(cat VERSION)
           [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::VERSION is not X.Y.Z: $version"; exit 1; }
+          rust_alpine=$(sed -nE 's/^FROM [^@]+@sha256:([0-9a-f]{12})[0-9a-f]* AS chef$/\1/p' Dockerfile)
+          rust_trixie=$(sed -nE 's/^FROM [^@]+@sha256:([0-9a-f]{12})[0-9a-f]* AS embed-chef$/\1/p' Dockerfile)
+          test -n "$rust_alpine" || { echo "::error::could not read chef base digest from Dockerfile"; exit 1; }
+          test -n "$rust_trixie" || { echo "::error::could not read embed-chef base digest from Dockerfile"; exit 1; }
           echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "atlas_scope=release-image-$rust_alpine" >> "$GITHUB_OUTPUT"
+          echo "compat_scope=optional-release-image-$rust_trixie" >> "$GITHUB_OUTPUT"
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
         with:
           driver-opts: image=mirror.gcr.io/moby/buildkit:buildx-stable-1
@@ -222,7 +256,7 @@ jobs:
         with:
           source: .
           files: docker-bake.hcl
-          targets: release
+          targets: ${{ needs.scope.outputs.pr_targets }}
           vars: |
             DEN_VERSION=${{ steps.source.outputs.version }}
             GIT_REVISION=${{ github.sha }}
@@ -231,8 +265,10 @@ jobs:
           set: |
             *.pull=true
             *.output=type=cacheonly
-            atlas.cache-from=type=gha,scope=release-image
-            compat.cache-from=type=gha,scope=optional-release-image
+            atlas.cache-from=type=gha,scope=${{ steps.source.outputs.atlas_scope }}
+            atlas.cache-from+=type=gha,scope=release-image
+            compat.cache-from=type=gha,scope=${{ steps.source.outputs.compat_scope }}
+            compat.cache-from+=type=gha,scope=optional-release-image
 
   # Main builds and scans an immutable candidate while the test jobs run. It is intentionally unsigned and never
   # receives :latest here; docker-publish promotes it only after this exact workflow has succeeded.
@@ -249,11 +285,28 @@ jobs:
           persist-credentials: false
       - name: Read release metadata
         id: source
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
           version=$(cat VERSION)
           [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::VERSION is not X.Y.Z: $version"; exit 1; }
+          rust_alpine=$(sed -nE 's/^FROM [^@]+@sha256:([0-9a-f]{12})[0-9a-f]* AS chef$/\1/p' Dockerfile)
+          test -n "$rust_alpine" || { echo "::error::could not read chef base digest from Dockerfile"; exit 1; }
+          scope="release-image-$rust_alpine"
+          # Key the cache scope by the Rust builder digest and skip exporting from superseded main SHAs so
+          # concurrent main runs cannot clobber a newer commit's cache.
+          cache_to=""
+          if [ "$GITHUB_REF" = refs/heads/main ]; then
+            tip=$(gh api "repos/$REPO/commits/main" --jq .sha 2>/dev/null || true)
+            if [ -z "$tip" ] || [ "$tip" = "$GITHUB_SHA" ]; then
+              cache_to="type=gha,mode=max,scope=$scope"
+            fi
+          fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "cache_scope=$scope" >> "$GITHUB_OUTPUT"
+          echo "cache_to=$cache_to" >> "$GITHUB_OUTPUT"
       - name: Log in to GHCR
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
@@ -279,8 +332,10 @@ jobs:
           build-args: |
             DEN_VERSION=${{ steps.source.outputs.version }}
             GIT_REVISION=${{ github.sha }}
-          cache-from: type=gha,scope=release-image
-          cache-to: type=gha,mode=max,scope=release-image
+          cache-from: |
+            type=gha,scope=${{ steps.source.outputs.cache_scope }}
+            type=gha,scope=release-image
+          cache-to: ${{ steps.source.outputs.cache_to }}
           # SLSA provenance and an SBOM, attached to the image index and so covered by its signature.
           provenance: mode=max
           sbom: true
@@ -353,11 +408,26 @@ jobs:
           persist-credentials: false
       - name: Read release metadata
         id: source
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
           version=$(cat VERSION)
           [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::VERSION is not X.Y.Z: $version"; exit 1; }
+          rust_trixie=$(sed -nE 's/^FROM [^@]+@sha256:([0-9a-f]{12})[0-9a-f]* AS embed-chef$/\1/p' Dockerfile)
+          test -n "$rust_trixie" || { echo "::error::could not read embed-chef base digest from Dockerfile"; exit 1; }
+          scope="optional-release-image-$rust_trixie"
+          cache_to=""
+          if [ "$GITHUB_REF" = refs/heads/main ]; then
+            tip=$(gh api "repos/$REPO/commits/main" --jq .sha 2>/dev/null || true)
+            if [ -z "$tip" ] || [ "$tip" = "$GITHUB_SHA" ]; then
+              cache_to="type=gha,mode=max,scope=$scope"
+            fi
+          fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "cache_scope=$scope" >> "$GITHUB_OUTPUT"
+          echo "cache_to=$cache_to" >> "$GITHUB_OUTPUT"
       - name: Log in to GHCR
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
@@ -388,8 +458,9 @@ jobs:
             EMBED_IMAGE=${{ env.EMBED_IMAGE }}
           set: |
             *.pull=true
-            *.cache-from=type=gha,scope=optional-release-image
-            compat.cache-to=type=gha,mode=max,scope=optional-release-image
+            compat.cache-from=type=gha,scope=${{ steps.source.outputs.cache_scope }}
+            compat.cache-from+=type=gha,scope=optional-release-image
+            compat.cache-to=${{ steps.source.outputs.cache_to }}
       - name: Record optional candidate digests
         id: digests
         env:

@@ -12,16 +12,23 @@ use std::time::{Duration, Instant};
 
 /// Start den-atlas on an ephemeral port and wait until it is answering.
 fn start() -> (Child, u16) {
+    start_with(&[])
+}
+
+fn start_with(extra: &[(&str, &str)]) -> (Child, u16) {
     let dir = std::env::temp_dir().join(format!("den-atlas-shutdown-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     // No dataset: `main` fails soft to catalog-only, which is enough to serve /health.
-    let mut child = Command::new(env!("CARGO_BIN_EXE_den-atlas"))
-        .env("DATA_DIR", &dir)
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_den-atlas"));
+    cmd.env("DATA_DIR", &dir)
         .env("PORT", "0")
+        .env_remove("DRAIN_GRACE_SECS")
         .stderr(Stdio::piped())
-        .stdout(Stdio::null())
-        .spawn()
-        .expect("the binary must start");
+        .stdout(Stdio::null());
+    for (k, v) in extra {
+        cmd.env(k, v);
+    }
+    let mut child = cmd.spawn().expect("the binary must start");
 
     // The listening line carries the port it actually bound. It is not necessarily the first line —
     // a missing dataset is reported before it — so read until it appears.
@@ -91,7 +98,7 @@ fn a_second_signal_ends_the_drain_at_once() {
 /// above would pass with no drain at all.
 #[test]
 fn one_signal_still_drains() {
-    let (mut child, port) = start();
+    let (mut child, port) = start_with(&[("DRAIN_GRACE_SECS", "1")]);
     let mut stuck = TcpStream::connect(("127.0.0.1", port)).expect("connect");
     stuck.write_all(b"GET /health HTTP/1.1\r\nHost: x\r\n").unwrap();
     stuck.flush().unwrap();
@@ -102,8 +109,8 @@ fn one_signal_still_drains() {
     let status = child.wait().expect("wait");
     let took = started.elapsed();
 
-    assert!(took > Duration::from_secs(4), "it did not drain at all: {took:?}");
-    assert!(took < Duration::from_secs(12), "the drain is unbounded again: {took:?}");
+    assert!(took >= Duration::from_millis(800), "it did not drain at all: {took:?}");
+    assert!(took < Duration::from_secs(5), "the drain is unbounded again: {took:?}");
     // A deadline reached is a designed outcome, not a crash: exiting non-zero put the unit in
     // `failed`, and any client can cause it.
     assert_eq!(status.code(), Some(0), "a routine drain timeout reported a crash");

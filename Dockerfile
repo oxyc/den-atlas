@@ -2,9 +2,11 @@
 # `scratch` → a ~few-MB, dependency-free image. The server speaks plain HTTP, and its outbound HTTPS
 # (JustWatch) uses rustls with bundled roots, so scratch needs no CA bundle. CI builds this with an empty
 # data/ (blobs gitignored) → the published image is the SERVER ONLY; mount the dataset at runtime:  docker run -p 8080:8080 -v /path/to/data:/app/data ghcr.io/oxyc/den-atlas
+FROM lukemathwalker/cargo-chef:0.1.79-rust-alpine@sha256:efb07d69acd25ca09e810564f4c402d4383683337e95685c49ae118626995d8e AS cargo-chef
+
 FROM rust:1.100.1-alpine@sha256:1906bb6dd3d6de828a5b0707f06fb35c1f1de4e79c3bceb0193df54e7caa6d32 AS chef
-RUN apk add --no-cache musl-dev \
-    && cargo install cargo-chef --version 0.1.78 --locked
+RUN apk add --no-cache musl-dev
+COPY --from=cargo-chef /usr/local/cargo/bin/cargo-chef /usr/local/cargo/bin/cargo-chef
 WORKDIR /app
 
 # Keep third-party crates in a layer keyed only by the manifests and lockfile. The planner reruns after a source
@@ -22,7 +24,8 @@ COPY Cargo.toml Cargo.lock ./
 COPY src ./src
 COPY crates ./crates
 COPY embed/Cargo.toml ./embed/Cargo.toml
-COPY embed/src ./embed/src
+# den-atlas does not depend on den-embed; stub its workspace bin so embed edits do not rebuild Atlas.
+RUN mkdir -p embed/src && printf 'fn main() {}\n' > embed/src/main.rs
 COPY judged/rail.json judged/rail-cross.json judged/franchise.json ./judged/
 # rust:alpine's default host target is x86_64-unknown-linux-musl → a fully static binary.
 RUN cargo build --release --locked -p den-atlas
@@ -42,8 +45,9 @@ RUN printf '%s\n' "$DEN_VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$' \
 FROM rust:1.100.1-trixie@sha256:d8efef4176c256ac3b3a94cb964ce570e37906df5a818b4e8a0993a886b5932f AS embed-chef
 WORKDIR /app
 RUN apt-get update && apt-get install -y --no-install-recommends build-essential \
-    && rm -rf /var/lib/apt/lists/* \
-    && cargo install cargo-chef --version 0.1.78 --locked
+    && rm -rf /var/lib/apt/lists/*
+# The musl cargo-chef binary is statically linked and runs on both Alpine and Debian builders.
+COPY --from=cargo-chef /usr/local/cargo/bin/cargo-chef /usr/local/cargo/bin/cargo-chef
 
 FROM embed-chef AS embed-planner
 COPY . .
@@ -52,7 +56,7 @@ RUN cargo chef prepare --recipe-path recipe.json
 # Keep the corpus inference runtime independent of the Rust ort wrapper. rc.15's automatic
 # download advances ORT from 1.28.0 to 1.31.0 and fails the committed byte-exact canary.
 # This is the same CPU archive (and hash) shipped by ort-sys rc.13, not a rebuilt approximation.
-FROM embed-chef AS embed-ort
+FROM debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979 AS embed-ort
 RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certificates xz-utils \
     && rm -rf /var/lib/apt/lists/*
 RUN curl -fsSL https://cdn.pyke.io/0/pyke:ort-rs/ms@1.28.0/x86_64-unknown-linux-gnu.tar.lzma2 -o /tmp/ort.tar.lzma2 \
@@ -68,12 +72,16 @@ COPY --from=embed-ort /opt/ort /opt/ort
 ENV ORT_LIB_PATH=/opt/ort ORT_SKIP_DOWNLOAD=1
 COPY --from=embed-planner /app/recipe.json recipe.json
 RUN cargo chef cook --release --locked --recipe-path recipe.json -p den-embed
+# den-embed is standalone; stub the other workspace members so Atlas source edits never invalidate it.
 COPY Cargo.toml Cargo.lock ./
-COPY src ./src
-COPY crates ./crates
+COPY crates/den-index/Cargo.toml ./crates/den-index/Cargo.toml
+COPY crates/den-titlesearch/Cargo.toml ./crates/den-titlesearch/Cargo.toml
 COPY embed/Cargo.toml ./embed/Cargo.toml
+RUN mkdir -p src crates/den-index/src crates/den-titlesearch/src \
+    && printf 'fn main() {}\n' > src/main.rs \
+    && : > crates/den-index/src/lib.rs \
+    && : > crates/den-titlesearch/src/lib.rs
 COPY embed/src ./embed/src
-COPY judged/rail.json judged/rail-cross.json judged/franchise.json ./judged/
 RUN cargo build --release --locked -p den-embed
 
 FROM debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979 AS embed-model

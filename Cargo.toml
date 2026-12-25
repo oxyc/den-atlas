@@ -59,6 +59,14 @@ tokio = { version = "1", features = ["test-util"] }
 tokio-stream = "0.1"
 blake2 = "0.11"
 
+# Faster dev/test builds and smaller CI caches without losing file:line backtraces, plus optimised JSON parsing
+# for the large fixture tests.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package.serde_json]
+opt-level = 3
+
 # Speed over size, everywhere: every More Like This, search and row walks tens of thousands of records, the
 # index load parses tens of megabytes of JSON, and a size-optimised build ("z", with a per-crate override that
 # the LTO link didn't honour) left the dot-product loop at scalar speed. The binary is a few MB larger, next to

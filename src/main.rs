@@ -620,7 +620,7 @@ async fn main() {
         on(state.playground && state.index.is_some()),
         state.admission.description(),
     );
-    let outcome = serve_until(listener, app, shutdown, DRAIN_GRACE).await;
+    let outcome = serve_until(listener, app, shutdown, drain_grace()).await;
     eprintln!("{}", outcome.describe());
     let code = outcome.exit_code();
     if code != 0 {
@@ -773,12 +773,43 @@ async fn serve_until(
 /// some window this binary runs where the runtime still kills at 10s. Sized to fit that window, the
 /// drain works everywhere and the container setting is headroom rather than a prerequisite.
 const DRAIN_GRACE: Duration = Duration::from_secs(8);
+const MAX_DRAIN_GRACE: Duration = Duration::from_secs(9);
 
-// Its whole reason for being 8 is that it must finish before an external stop timeout kills us, and
+// Both the default and the ceiling must finish before an external stop timeout kills us, and
 // the smallest one that can apply is podman's and docker's default 10s. A test only guards what
 // someone remembers to run, and every test here passes its own grace, so raising this to 600 changed
 // nothing anywhere. This fails the build.
 const _: () = assert!(DRAIN_GRACE.as_secs() < 10);
+const _: () = assert!(MAX_DRAIN_GRACE.as_secs() < 10);
+const _: () = assert!(DRAIN_GRACE.as_secs() <= MAX_DRAIN_GRACE.as_secs());
+
+/// Drain grace from `DRAIN_GRACE_SECS`, clamped to `1..=9` so an override can never outlast a
+/// container runtime's default 10s stop timeout.
+fn drain_grace() -> Duration {
+    drain_grace_from(env_opt("DRAIN_GRACE_SECS").as_deref())
+}
+
+fn drain_grace_from(raw: Option<&str>) -> Duration {
+    let default = DRAIN_GRACE.as_secs();
+    let max = MAX_DRAIN_GRACE.as_secs();
+    let secs = match raw {
+        None => default,
+        Some(raw) => match raw.trim().parse::<u64>() {
+            Ok(v) => {
+                let clamped = v.clamp(1, max);
+                if clamped != v {
+                    eprintln!("DRAIN_GRACE_SECS={v} is outside 1..={max}; using {clamped}");
+                }
+                clamped
+            }
+            Err(_) => {
+                eprintln!("DRAIN_GRACE_SECS={raw:?} is not a number; using the default {default}");
+                default
+            }
+        },
+    };
+    Duration::from_secs(secs)
+}
 
 /// Resolves when the process is asked to stop.
 ///
@@ -921,6 +952,15 @@ mod tests {
         let meta = std::fs::read_to_string(dir.join("dataset.meta.json")).unwrap();
         std::fs::write(dir.join("dataset.meta.json"), meta.replace(r#""fixture""#, r#""v9""#)).unwrap();
         assert_eq!(check_dataset(&dir), 1, "the store says fixture and the manifest says v9");
+    }
+
+    #[test]
+    fn drain_grace_clamps_to_the_stop_timeout_window() {
+        assert_eq!(drain_grace_from(None), DRAIN_GRACE);
+        assert_eq!(drain_grace_from(Some("1")), Duration::from_secs(1));
+        assert_eq!(drain_grace_from(Some("0")), Duration::from_secs(1));
+        assert_eq!(drain_grace_from(Some("600")), MAX_DRAIN_GRACE);
+        assert_eq!(drain_grace_from(Some("not-a-number")), DRAIN_GRACE);
     }
 
     /// On by default — the opposite default from `LOG_REQUESTS`/`PLAYGROUND` — and off only for one
