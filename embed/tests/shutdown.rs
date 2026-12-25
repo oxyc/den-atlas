@@ -143,7 +143,7 @@ fn log_after_exit(log: &Log) -> String {
 /// down — and the model can take a while to drop, making the window worse.
 #[test]
 fn a_partial_request_cannot_hold_shutdown_open() {
-    let (mut child, port) = start();
+    let (mut child, port) = start_with(&[("DRAIN_GRACE_SECS", "1")]);
     let mut stuck = TcpStream::connect(("127.0.0.1", port)).expect("connect");
     stuck.write_all(b"GET /health HTTP/1.1\r\nHost: x\r\n").unwrap(); // no blank line
     stuck.flush().unwrap();
@@ -155,8 +155,8 @@ fn a_partial_request_cannot_hold_shutdown_open() {
         .expect("the process never exited — the drain is unbounded");
     let took = started.elapsed();
 
-    assert!(took > Duration::from_secs(4), "it did not drain at all: {took:?}");
-    assert!(took < Duration::from_secs(12), "the drain is unbounded: {took:?}");
+    assert!(took >= Duration::from_millis(800), "it did not drain at all: {took:?}");
+    assert!(took < Duration::from_secs(5), "the drain is unbounded: {took:?}");
     // A deadline reached is designed, not a crash: exiting non-zero puts the unit in `failed`, and
     // any client can cause it.
     assert_eq!(status.code(), Some(0), "a routine drain timeout reported a crash");
@@ -258,10 +258,10 @@ fn an_over_large_drain_grace_is_clamped() {
 /// asserts this property; nothing tested it, and the mutation survived the whole suite.
 #[test]
 fn the_grace_clock_starts_at_the_signal_not_at_boot() {
-    let (mut child, port) = start_with(&[("DRAIN_GRACE_SECS", "2")]);
+    let (mut child, port) = start_with(&[("DRAIN_GRACE_SECS", "1")]);
 
     // Well past the grace, with no signal sent. The service must still be serving.
-    std::thread::sleep(Duration::from_secs(4));
+    std::thread::sleep(Duration::from_secs(2));
     let mut probe = TcpStream::connect(("127.0.0.1", port)).expect("still accepting");
     probe.write_all(b"GET /health HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").unwrap();
     let mut body = String::new();

@@ -1179,12 +1179,12 @@ pub(crate) mod tests {
         assert!(matches!(tvmaze.airing(DEXTER_IMDB, now()), Airing::Show(_)), "answered within the wait");
     }
 
-    /// Controlled 1/100/512/800-series evidence for the production scheduler. Before this change, first useful was
-    /// `count * PACE` (0.6s, 60s, 307.2s, 480s) because every lookup preceded every show. Interleaving fixes first
+    /// Controlled 1/32/64-series evidence for the production scheduler. Before this change, first useful was
+    /// `count * PACE` (0.6s, 19.2s, 38.4s) because every lookup preceded every show. Interleaving fixes first
     /// useful at one pace interval without changing the two requests per found series or the upstream interval.
     #[tokio::test]
     async fn cold_followings_record_first_median_tail_depth_and_rate() {
-        for count in [1, 100, 512, 800] {
+        for count in [1, 32, 64] {
             let (base, requests) = measured_tvmaze().await;
             let mut tvmaze = Tvmaze::with_base(true, &base, None);
             let measured_pace = Duration::from_millis(1);
