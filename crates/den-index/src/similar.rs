@@ -1044,7 +1044,7 @@ pub(crate) fn noul_cosine(seed: &[Weighted], theirs: &[Weighted]) -> Option<f64>
     }
     let norm = |v: &[Weighted]| v.iter().map(|(_, p)| p * p).sum::<f64>().sqrt();
     let d = norm(seed) * norm(theirs);
-    (d > 0.0).then(|| dot / d)
+    (d > 0.0).then_some(dot / d)
 }
 
 /// An axis, by its index in the fixed 12-axis order (den-spec store-v1 §Facets).
