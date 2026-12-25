@@ -96,7 +96,7 @@ pub(crate) struct Metrics {
 
 impl Metrics {
     fn holdout_recall(&self) -> Option<f64> {
-        (self.holdout_denominator > 0).then(|| self.holdout_found as f64 / self.holdout_denominator as f64)
+        (self.holdout_denominator > 0).then_some(self.holdout_found as f64 / self.holdout_denominator as f64)
     }
 }
 
